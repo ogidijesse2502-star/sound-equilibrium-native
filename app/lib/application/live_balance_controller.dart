@@ -1,0 +1,301 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/foundation.dart';
+
+import '../domain/models/audio_device.dart';
+import '../domain/models/live_engine_state.dart';
+import '../domain/models/platform_capabilities.dart';
+import '../domain/models/sound_profile.dart';
+import '../domain/services/schema_migrator.dart';
+import '../infrastructure/audio/audio_engine_gateway.dart';
+import '../infrastructure/storage/local_json_store.dart';
+
+/// Phase 2 & Phase 3 Application Controller: Live Dynamic Balancing & SoundProfiles.
+/// Enforces atomic profile updates (EQ + dynamics together), factory profile
+/// immutability, explicit unsaved-change tracking, bypass, and loudness-matched A/B.
+class LiveBalanceController extends ChangeNotifier {
+  LiveBalanceController({
+    required this.engine,
+    required this.store,
+    required this.capabilities,
+  }) : _workingProfile = SoundProfile.factoryProfiles.first,
+       _selectedProfile = SoundProfile.factoryProfiles.first {
+    _meterSub = engine.meterStream.listen((frame) {
+      _meters = frame;
+      notifyListeners();
+    });
+  }
+
+  final AudioEngineGateway engine;
+  final LocalJsonStore store;
+  final PlatformCapabilities capabilities;
+
+  StreamSubscription<MeterSnapshot>? _meterSub;
+  List<AudioDevice> _devices = const [];
+  AudioDevice? _selectedInput;
+  AudioDevice? _selectedOutput;
+  LiveRouteMode _routeMode = LiveRouteMode.testSignal;
+  AudioRouteStatus _status = AudioRouteStatus.idle;
+  String? _statusMessage;
+
+  List<SoundProfile> _customProfiles = const [];
+  SoundProfile _selectedProfile;
+  SoundProfile _workingProfile;
+  bool _bypass = false;
+  AbCompareMode _abMode = AbCompareMode.processed;
+  MeterSnapshot _meters = const MeterSnapshot();
+
+  List<AudioDevice> get inputDevices =>
+      _devices.where((d) => d.kind == AudioDeviceKind.inputMicOrLine).toList();
+  List<AudioDevice> get outputDevices =>
+      _devices.where((d) => d.kind == AudioDeviceKind.outputPhysical).toList();
+  AudioDevice? get selectedInput => _selectedInput;
+  AudioDevice? get selectedOutput => _selectedOutput;
+  LiveRouteMode get routeMode => _routeMode;
+  AudioRouteStatus get status => _status;
+  String? get statusMessage => _statusMessage;
+
+  List<SoundProfile> get factoryProfiles => SoundProfile.factoryProfiles;
+  List<SoundProfile> get customProfiles => _customProfiles;
+  List<SoundProfile> get allProfiles => [...factoryProfiles, ...customProfiles];
+
+  SoundProfile get selectedProfile => _selectedProfile;
+  SoundProfile get workingProfile => _workingProfile;
+  bool get hasUnsavedChanges => !_workingProfile.dspEquals(_selectedProfile);
+  bool get bypass => _bypass;
+  AbCompareMode get abMode => _abMode;
+  MeterSnapshot get meters => _meters;
+  bool get isRunning => _status == AudioRouteStatus.running || _status == AudioRouteStatus.bypassed;
+
+  Future<void> initialize() async {
+    _customProfiles = await store.loadCustomSoundProfiles();
+    _devices = await engine.enumerateDevices();
+    if (inputDevices.isNotEmpty) _selectedInput = inputDevices.first;
+    if (outputDevices.isNotEmpty) _selectedOutput = outputDevices.first;
+    _pushStateToNative();
+    notifyListeners();
+  }
+
+  void setRouteMode(LiveRouteMode mode) {
+    if (mode == LiveRouteMode.windowsWholeComputerGated &&
+        !capabilities.wholeComputerLiveProcessing.supported) {
+      _statusMessage = capabilities.wholeComputerLiveProcessing.reason;
+      notifyListeners();
+      return;
+    }
+    if (mode == LiveRouteMode.loopbackCaptureOnly &&
+        !capabilities.loopbackCaptureOnly.supported) {
+      _statusMessage = capabilities.loopbackCaptureOnly.reason;
+      notifyListeners();
+      return;
+    }
+    _routeMode = mode;
+    _statusMessage = null;
+    notifyListeners();
+  }
+
+  void selectInput(AudioDevice? d) {
+    _selectedInput = d;
+    notifyListeners();
+  }
+
+  void selectOutput(AudioDevice? d) {
+    _selectedOutput = d;
+    notifyListeners();
+  }
+
+  Future<void> startLiveEngine() async {
+    if (_routeMode == LiveRouteMode.windowsWholeComputerGated) {
+      _status = AudioRouteStatus.error;
+      _statusMessage = capabilities.wholeComputerLiveProcessing.reason;
+      notifyListeners();
+      return;
+    }
+    if (!engine.isNativeLoaded) {
+      _status = AudioRouteStatus.error;
+      _statusMessage = engine.loadError ?? 'Native engine unavailable.';
+      notifyListeners();
+      return;
+    }
+
+    try {
+      _pushStateToNative();
+      await engine.startEngine(
+        routeMode: _routeMode,
+        inputDevice: _selectedInput,
+        outputDevice: _selectedOutput,
+      );
+      _status = _bypass ? AudioRouteStatus.bypassed : AudioRouteStatus.running;
+      _statusMessage = null;
+      notifyListeners();
+    } catch (e) {
+      _status = AudioRouteStatus.error;
+      _statusMessage = '$e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> stopLiveEngine() async {
+    await engine.stopEngine();
+    _status = AudioRouteStatus.idle;
+    notifyListeners();
+  }
+
+  /// Atomically applies both EQ and dynamics from a named profile.
+  void selectProfile(SoundProfile profile) {
+    _selectedProfile = profile;
+    _workingProfile = profile.copyWith();
+    _pushStateToNative();
+    notifyListeners();
+  }
+
+  void setBypass(bool value) {
+    _bypass = value;
+    if (isRunning) {
+      _status = _bypass ? AudioRouteStatus.bypassed : AudioRouteStatus.running;
+    }
+    _pushStateToNative();
+    notifyListeners();
+  }
+
+  void setAbMode(AbCompareMode mode) {
+    _abMode = mode;
+    _pushStateToNative();
+    notifyListeners();
+  }
+
+  /// Sets Balance Strength preset (Gentle / Balanced / Strong) independently of EQ bars.
+  void applyBalanceStrengthPreset(BalanceStrengthPreset preset) {
+    _workingProfile = _workingProfile.copyWith(
+      balanceStrength: preset.defaultStrength,
+      maxBoostDb: preset.defaultMaxBoostDb,
+      maxCutDb: preset.defaultMaxCutDb,
+    );
+    _pushStateToNative();
+    notifyListeners();
+  }
+
+  void updateEqBand(int bandIndex, double gainDb) {
+    if (bandIndex < 0 || bandIndex >= 10) return;
+    final nextBands = List<double>.from(_workingProfile.eqBandGainsDb);
+    nextBands[bandIndex] = gainDb.clamp(-12.0, 12.0);
+    _workingProfile = _workingProfile.copyWith(eqBandGainsDb: nextBands);
+    _pushStateToNative();
+    notifyListeners();
+  }
+
+  void updateWorkingProfile(SoundProfile updated) {
+    _workingProfile = updated.sanitized();
+    _pushStateToNative();
+    notifyListeners();
+  }
+
+  void resetUnsavedChanges() {
+    _workingProfile = _selectedProfile.copyWith();
+    _pushStateToNative();
+    notifyListeners();
+  }
+
+  /// One-action save of current EQ + dynamics as a custom profile.
+  /// Never overwrites read-only factory profiles.
+  Future<SoundProfile> saveCurrentAsCustomProfile({
+    required String name,
+    String description = 'Saved from Live Balance controls',
+  }) async {
+    final created = _workingProfile.duplicateAsCustom(
+      newId: 'custom-${DateTime.now().toUtc().millisecondsSinceEpoch}',
+      newName: name.trim().isEmpty ? 'Custom Profile' : name.trim(),
+    ).copyWith(description: description);
+
+    _customProfiles = [..._customProfiles, created];
+    _selectedProfile = created;
+    _workingProfile = created.copyWith();
+    await store.saveCustomSoundProfiles(_customProfiles);
+    _pushStateToNative();
+    notifyListeners();
+    return created;
+  }
+
+  Future<void> saveChangesToSelectedCustomProfile() async {
+    if (_selectedProfile.isFactory) {
+      throw StateError('Factory profiles are read-only. Save as a Custom profile instead.');
+    }
+    final updated = _workingProfile.copyWith(id: _selectedProfile.id, isFactory: false);
+    _customProfiles = _customProfiles.map((p) => p.id == updated.id ? updated : p).toList();
+    _selectedProfile = updated;
+    _workingProfile = updated.copyWith();
+    await store.saveCustomSoundProfiles(_customProfiles);
+    _pushStateToNative();
+    notifyListeners();
+  }
+
+  Future<SoundProfile> duplicateProfile(SoundProfile source, {String? customName}) async {
+    final copy = source.duplicateAsCustom(
+      newId: 'custom-${DateTime.now().toUtc().millisecondsSinceEpoch}',
+      newName: customName ?? '${source.name} (Copy)',
+    );
+    _customProfiles = [..._customProfiles, copy];
+    await store.saveCustomSoundProfiles(_customProfiles);
+    notifyListeners();
+    return copy;
+  }
+
+  Future<void> renameCustomProfile(String id, String newName) async {
+    _customProfiles = _customProfiles.map((p) {
+      if (p.id == id && !p.isFactory) {
+        return p.copyWith(name: newName);
+      }
+      return p;
+    }).toList();
+    if (_selectedProfile.id == id) {
+      _selectedProfile = _selectedProfile.copyWith(name: newName);
+      _workingProfile = _workingProfile.copyWith(name: newName);
+    }
+    await store.saveCustomSoundProfiles(_customProfiles);
+    notifyListeners();
+  }
+
+  Future<void> deleteCustomProfile(String id) async {
+    final target = _customProfiles.where((p) => p.id == id).firstOrNull;
+    if (target == null || target.isFactory) return;
+    _customProfiles = _customProfiles.where((p) => p.id != id).toList();
+    if (_selectedProfile.id == id) {
+      selectProfile(factoryProfiles.first);
+    }
+    await store.saveCustomSoundProfiles(_customProfiles);
+    notifyListeners();
+  }
+
+  String exportProfileJson(SoundProfile profile) {
+    const encoder = JsonEncoder.withIndent('  ');
+    return encoder.convert(profile.toJson());
+  }
+
+  Future<SoundProfile> importProfileJson(String rawJson) async {
+    final map = jsonDecode(rawJson) as Map<String, dynamic>;
+    final migrated = SchemaMigrator.migrateSoundProfileJson(map);
+    final imported = SoundProfile.fromJson(migrated).duplicateAsCustom(
+      newId: 'custom-import-${DateTime.now().toUtc().millisecondsSinceEpoch}',
+      newName: '${migrated['name'] ?? 'Imported'} (Imported)',
+    );
+    _customProfiles = [..._customProfiles, imported];
+    await store.saveCustomSoundProfiles(_customProfiles);
+    notifyListeners();
+    return imported;
+  }
+
+  void _pushStateToNative() {
+    engine.applyDspState(
+      profile: _workingProfile,
+      bypass: _bypass,
+      abMode: _abMode,
+    );
+  }
+
+  @override
+  void dispose() {
+    _meterSub?.cancel();
+    super.dispose();
+  }
+}

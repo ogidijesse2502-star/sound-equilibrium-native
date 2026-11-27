@@ -74,6 +74,19 @@ The initial Phase 0 prototype used a `SeqLockBox<T>` that performed concurrent n
    - Release-acquire synchronization on `shared_.exchange(..., std::memory_order_acq_rel)` establishes formal *synchronizes-with* / *happens-before* edges across every slot transfer, ensuring producer writes happen-before consumer reads and consumer reads happen-before subsequent slot reuse by the producer.
 3. **Empirical Sanitizer Verification (`verified`):** Compiled and passed `make tsan` (`-fsanitize=thread`) and `make asan` (`-fsanitize=address,undefined`) under multi-threaded concurrent stress (`test_concurrent_race_free_stress`: 2 concurrent param-writer threads + 1 meter-polling reader thread + 30 Hz telemetry thread + simulated RT audio thread) with **zero data races and zero UB**.
 
+#### 3.3.1 Target-Specific C++17 Atomic Lock-Free Guarantees (`verified` on x86_64; compile-time enforced on all targets)
+
+To guarantee that no real-time audio callback can ever silently fall back to a runtime mutex inside `libatomic` on any supported target architecture, the production native engine (`native/engine/`) restricts all RT-path atomics to **32-bit-or-smaller types** and enforces lock-freedom at compile time with `static_assert`:
+
+| Atomic Field (RT Path) | C++ Type | Windows x64 / Linux x64 | Android ARM64 (`aarch64`) | Android ARMv7 / x86 (32-bit) | Enforcement |
+|---|---|---|---|---|---|
+| `TripleBuffer<T>::shared_` | `std::atomic<uint8_t>` | Always lock-free (`LOCK XCHG`) | Always lock-free (`LDAXR`/`STLXR` or `SWPAL`) | Always lock-free (`LDREXB`/`STREXB`) | `static_assert(std::atomic<uint8_t>::is_always_lock_free)` |
+| `SpscRingBuffer::write_idx_`, `read_idx_` | `std::atomic<uint32_t>` | Always lock-free | Always lock-free | Always lock-free | `static_assert(std::atomic<uint32_t>::is_always_lock_free)` |
+| `xrun_count`, `rec_dropped_frames`, `rec_active` | `std::atomic<uint32_t>` | Always lock-free | Always lock-free | Always lock-free | `static_assert(std::atomic<uint32_t>::is_always_lock_free)` |
+| `reported_latency_ms` | `std::atomic<float>` (replaces `double` on RT path) | Always lock-free | Always lock-free | Always lock-free (avoids 64-bit `double` lock fallback on 32-bit targets) | `static_assert(std::atomic<float>::is_always_lock_free)` |
+
+*(Note: 64-bit counters such as `frames_processed` and `sequence` are owned exclusively by the single RT audio thread as plain non-atomic `uint64_t` and published inside `TripleBuffer<SeMeterSnapshot>`, so they never require 64-bit atomic RMW instructions.)*
+
 ### 3.4 Threading Diagram
 
 ```text
@@ -164,6 +177,18 @@ A fixed `-55 dBFS` threshold fails in two common cases: (a) quiet acoustic/mic s
 3. **Safe silence behavior:**
    - Below gate floor, hold current gain frozen for **`250 ms`** (prevents syllable-gap pumping on natural speech).
    - If silence continues past `250 ms`, smoothly decay `dynamic_gain_lin` toward **`1.0` (`0 dB` unity)** with a **`1500 ms` time constant** — zero clicks, zero runaway boost in silence or ambient noise.
+4. **Strength Presets, Reference Level & Downstream Dynamics Coordination (`verified` in `native/engine/`):**
+   - **Target reference level:** `-18.0 dBFS` relative digital RMS (explicitly **not** broadcast LUFS; no ITU-R BS.1770 claim is made unless a full K-weighted integrated loudness meter is implemented).
+   - **User-facing Balance Strength mapping** (kept strictly distinct from EQ bars):
+     - `Gentle`: `strength = 0.25`, `maxBoostDb = 4.0`, `maxCutDb = 8.0`
+     - `Balanced` (default): `strength = 0.45`, `maxBoostDb = 6.0`, `maxCutDb = 12.0`
+     - `Strong`: `strength = 0.70`, `maxBoostDb = 9.0`, `maxCutDb = 16.0`
+     - Custom/Advanced exposes continuous `strength [0.0, 1.0]`, `maxBoostDb [0.0, 12.0]`, `maxCutDb [0.0, 24.0]`, `attackMs [20, 500]` (default `80 ms` for cuts), `releaseMs [100, 2000]` (default `400 ms` for boosts), and `noiseGateFloorDbfs [-80, -30]` (default `-50 dBFS`).
+   - **Role split between Leveler, Compressor, and Final Limiter:**
+     - **Adaptive Leveler:** Slow (`300 ms` RMS tracker, `80/400 ms` gain smoothing) gradual macro-loudness riding within one source.
+     - **Stereo-Linked Compressor (Phase 2):** Faster short-term dynamic control (`threshold [-36, 0] dBFS`, `ratio [1.0, 10.0]`, soft `knee [0, 12] dB`, `attack [1, 100] ms`, `release [20, 1000] ms`, stereo-linked peak/RMS detection).
+     - **Final Safety Limiter:** Instant-attack stereo-linked peak ceiling (`[-6.0, -0.1] dBFS`, `release [10, 500] ms`) catching peaks after ALL gain-adding stages (pre-EQ trim, positive EQ bands, leveler boost, compressor makeup).
+   - **Loudness-Matched Dry/Processed A/B Comparison:** Tracks smoothed dry RMS vs processed RMS (`300 ms` window). When `ab_mode == DRY_MATCHED`, applies an attenuation-only trim (or bounded match gain `<= 0 dB` relative to ceiling, clamped through the safety ceiling) so toggling Dry vs Processed compares tonal/dynamic quality at matched perceived loudness without bias or clipping.
 
 ### 6.3 Positive EQ Headroom & Post-Gain Limiter Ordering (`verified` invariant; EQ biquad bank deferred to Phase 2)
 
