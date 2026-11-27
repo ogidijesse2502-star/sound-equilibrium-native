@@ -383,6 +383,14 @@ void test_phase3_factory_profiles() {
   for (uint32_t id = 0; id <= SE_PROFILE_NIGHT_LOW_VOLUME; ++id) {
     SeDspConfig preset{};
     assert(se_profile_get_factory_preset(id, &preset) == SE_OK);
+    if (id == SE_PROFILE_MUSIC_NATURAL) {
+      /* Music / Natural intentionally disables adaptive leveling by default */
+      assert(preset.leveler_enabled == 0u);
+      assert(preset.balance_strength == 0.0f);
+    } else {
+      assert(preset.leveler_enabled == 1u);
+      assert(preset.balance_strength > 0.0f);
+    }
     assert(se_audio_engine_apply_config(eng, &preset) == SE_OK);
     se_audio_engine_process_block(eng, in.data(), out.data(), 128);
     for (float s : out) {

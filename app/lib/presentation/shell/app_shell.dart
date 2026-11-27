@@ -82,7 +82,32 @@ class _AppShellState extends State<AppShell> {
             ],
           ),
           const VerticalDivider(width: 1),
-          Expanded(child: screens[_selectedIndex]),
+          Expanded(
+            child: Column(
+              children: [
+                if (!widget.liveBalanceController.store.isPersistent &&
+                    widget.liveBalanceController.store.storageNotice != null)
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                    color: AppTheme.accentAmber.withValues(alpha: 0.16),
+                    child: Row(
+                      children: [
+                        const Icon(Icons.info_outline, size: 18, color: AppTheme.accentAmber),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            widget.liveBalanceController.store.storageNotice!,
+                            style: const TextStyle(fontSize: 12, color: AppTheme.textPrimary),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                Expanded(child: screens[_selectedIndex]),
+              ],
+            ),
+          ),
         ],
       ),
     );

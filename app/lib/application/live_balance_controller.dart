@@ -178,8 +178,11 @@ class LiveBalanceController extends ChangeNotifier {
   }
 
   /// Sets Balance Strength preset (Gentle / Balanced / Strong) independently of EQ bars.
+  /// Explicitly enables the adaptive leveler when the user selects an active strength preset
+  /// (for example, opting into Gentle leveling from Music / Natural where leveling defaults OFF).
   void applyBalanceStrengthPreset(BalanceStrengthPreset preset) {
     _workingProfile = _workingProfile.copyWith(
+      levelerEnabled: true,
       balanceStrength: preset.defaultStrength,
       maxBoostDb: preset.defaultMaxBoostDb,
       maxCutDb: preset.defaultMaxCutDb,

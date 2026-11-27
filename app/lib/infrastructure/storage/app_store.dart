@@ -8,6 +8,13 @@ abstract class AppStore {
   String get appDataDirPath;
   String get recordingsDirPath;
 
+  /// True when data persists across restarts (native filesystem / IndexedDB).
+  /// False when session-only temporary storage is active (e.g., MemoryWebStore).
+  bool get isPersistent;
+
+  /// Optional user-facing notice displayed when storage is temporary/session-only.
+  String? get storageNotice;
+
   Future<void> ensureDirectories();
   Future<void> setRecordingsDir(String path);
 

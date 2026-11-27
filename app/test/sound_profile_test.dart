@@ -13,6 +13,9 @@ void main() {
         expect(p.maxBoostDb, greaterThanOrEqualTo(0.0));
         expect(p.maxCutDb, greaterThanOrEqualTo(0.0));
       }
+      final music = SoundProfile.factoryProfiles.firstWhere((p) => p.id == 'factory-music-natural');
+      expect(music.levelerEnabled, isFalse);
+      expect(music.balanceStrength, 0.0);
     });
 
     test('sanitized() enforces attenuation-only outputTrimDb and bounded EQ', () {

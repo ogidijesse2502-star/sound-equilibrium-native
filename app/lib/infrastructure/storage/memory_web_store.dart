@@ -15,10 +15,17 @@ class MemoryWebStore implements AppStore {
   List<SoundProfile> _customProfiles = const [];
 
   @override
-  String get appDataDirPath => 'web-memory://app_data';
+  String get appDataDirPath => 'web-memory://temporary_session';
 
   @override
   String get recordingsDirPath => 'Unavailable on Flutter Web (local WAV filesystem required)';
+
+  @override
+  bool get isPersistent => false;
+
+  @override
+  String? get storageNotice =>
+      'Temporary Web Session Storage: custom profiles and Room Analyzer sessions are kept in memory only and will be lost on page reload (IndexedDB persistence is planned for the Phase 6 Web slice).';
 
   @override
   Future<void> ensureDirectories() async {}

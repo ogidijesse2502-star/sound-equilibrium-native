@@ -4,6 +4,7 @@ import 'package:sound_equilibrium/domain/models/recording_models.dart';
 import 'package:sound_equilibrium/domain/models/room_analyzer_models.dart';
 import 'package:sound_equilibrium/domain/services/report_formatter.dart';
 import 'package:sound_equilibrium/infrastructure/audio/web_unavailable_audio_engine.dart';
+import 'package:sound_equilibrium/infrastructure/storage/memory_web_store.dart';
 
 void main() {
   group('Phase 1 Room Analyzer report honesty', () {
@@ -131,6 +132,10 @@ void main() {
       expect(stub.isNativeLoaded, isFalse);
       expect(stub.loadError, contains('dart:ffi'));
       stub.dispose();
+
+      final webStore = MemoryWebStore();
+      expect(webStore.isPersistent, isFalse);
+      expect(webStore.storageNotice, contains('lost on page reload'));
     });
   });
 }

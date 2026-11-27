@@ -20,8 +20,14 @@ class LocalJsonStore implements AppStore {
   final Directory _appDataDir;
   Directory _recordingsDir;
 
+  @override
   String get appDataDirPath => _appDataDir.path;
+  @override
   String get recordingsDirPath => _recordingsDir.path;
+  @override
+  bool get isPersistent => true;
+  @override
+  String? get storageNotice => null;
 
   Future<void> setRecordingsDir(String path) async {
     _recordingsDir = Directory(path);

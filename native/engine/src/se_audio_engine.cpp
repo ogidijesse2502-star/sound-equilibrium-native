@@ -282,13 +282,19 @@ SE_API int32_t se_profile_get_factory_preset(uint32_t factory_id, SeDspConfig* o
       return SE_OK;
     }
     case SE_PROFILE_MUSIC_NATURAL: {
-      /* Preserve musical dynamics with gentle leveling and subtle warmth/air */
+      /*
+       * Preserve musical macro-dynamics and quiet intros/outros:
+       * Adaptive leveler is DISABLED by default on Music / Natural so a -18 dBFS
+       * RMS target does not flatten crescendos or boost quiet passages. Users can
+       * opt in to Gentle leveling live and save a custom profile if desired.
+       */
       const float g[10] = {1.0f, 1.0f, 0.5f, 0.0f, 0.0f, 0.0f, 0.5f, 0.5f, 1.0f, 1.0f};
       set_eq(g);
       out_cfg->headroom_trim_db = -1.5f;
-      out_cfg->balance_strength = 0.25f; /* Gentle — avoids flattening music */
-      out_cfg->max_boost_db = 4.0f;
-      out_cfg->max_cut_db = 8.0f;
+      out_cfg->leveler_enabled = 0u;
+      out_cfg->balance_strength = 0.0f;
+      out_cfg->max_boost_db = 0.0f;
+      out_cfg->max_cut_db = 0.0f;
       out_cfg->noise_gate_floor_dbfs = -56.0f;
       out_cfg->comp_threshold_dbfs = -14.0f;
       out_cfg->comp_ratio = 1.5f;
