@@ -32,61 +32,67 @@ inline float linear_to_db(float lin) {
 }
 
 /*
- * Wait-free single-writer seqlock for POD structs.
- * Readers can either call try_read (wait-free, used on RT audio thread)
- * or read_blocking_free (bounded retry loop, used on non-RT threads).
+ * Formally C++17 race-free, strictly wait-free, bounded O(1) Single-Producer /
+ * Single-Consumer Triple Buffer.
+ *
+ * Invariant: At every instant, {write_idx_, shared_ & 0x03, read_idx_} is a
+ * permutation of {0, 1, 2}.
+ * - Producer exclusively owns slots_[write_idx_].
+ * - Consumer exclusively owns slots_[read_idx_].
+ * - Ownership transfers ONLY through shared_.exchange(..., memory_order_acq_rel),
+ *   establishing formal C++17 happens-before edges with zero data races, zero
+ *   spin loops, zero CAS retry loops, and zero locks.
  */
 template <typename T>
-class SeqLockBox {
+class TripleBuffer {
  public:
-  SeqLockBox() : seq_(0) { std::memset(&data_, 0, sizeof(T)); }
-
-  void write(const T& value) {
-    uint64_t s = seq_.load(std::memory_order_relaxed);
-    seq_.store(s + 1, std::memory_order_release);
-    std::atomic_thread_fence(std::memory_order_release);
-    data_ = value;
-    std::atomic_thread_fence(std::memory_order_release);
-    seq_.store(s + 2, std::memory_order_release);
+  TripleBuffer() : shared_(1u), write_idx_(0u), read_idx_(2u) {
+    std::memset(slots_, 0, sizeof(slots_));
   }
 
-  /* Wait-free read for real-time audio thread: never spins. */
-  bool try_read(T& out) const {
-    uint64_t s1 = seq_.load(std::memory_order_acquire);
-    if ((s1 & 1u) != 0u) {
-      return false;
-    }
-    T tmp = data_;
-    std::atomic_thread_fence(std::memory_order_acquire);
-    uint64_t s2 = seq_.load(std::memory_order_acquire);
-    if (s1 != s2) {
-      return false;
-    }
-    out = tmp;
-    return true;
+  explicit TripleBuffer(const T& initial) : shared_(1u), write_idx_(0u), read_idx_(2u) {
+    slots_[0] = initial;
+    slots_[1] = initial;
+    slots_[2] = initial;
   }
 
-  /* Bounded retry read for UI / telemetry threads. */
-  bool read(T& out, int max_attempts = 16) const {
-    for (int i = 0; i < max_attempts; ++i) {
-      if (try_read(out)) {
-        return true;
-      }
+  /* Wait-free O(1) single-producer publish (1 atomic exchange). */
+  void publish(const T& value) {
+    slots_[write_idx_] = value;
+    const uint8_t prev =
+        shared_.exchange(static_cast<uint8_t>(write_idx_ | kDirtyBit), std::memory_order_acq_rel);
+    write_idx_ = static_cast<uint8_t>(prev & kIndexMask);
+  }
+
+  /* Wait-free O(1) single-consumer snapshot fetch (at most 1 atomic exchange). */
+  const T& consume() {
+    if ((shared_.load(std::memory_order_relaxed) & kDirtyBit) != 0u) {
+      const uint8_t prev = shared_.exchange(read_idx_, std::memory_order_acq_rel);
+      read_idx_ = static_cast<uint8_t>(prev & kIndexMask);
     }
-    return false;
+    return slots_[read_idx_];
   }
 
  private:
-  std::atomic<uint64_t> seq_;
-  T data_;
+  static constexpr uint8_t kIndexMask = 0x03u;
+  static constexpr uint8_t kDirtyBit = 0x04u;
+
+  alignas(64) T slots_[3];
+  alignas(64) std::atomic<uint8_t> shared_;
+  alignas(64) uint8_t write_idx_;
+  alignas(64) uint8_t read_idx_;
 };
 
 void sanitize_params(SeControlParams& p) {
   p.bypass = p.bypass ? 1u : 0u;
   p.input_trim_db = clampf(p.input_trim_db, -24.0f, 12.0f);
-  p.output_trim_db = clampf(p.output_trim_db, -24.0f, 12.0f);
+  /* Post-limiter output trim is strictly attenuation-only so ceiling is invariant. */
+  p.output_trim_db = clampf(p.output_trim_db, -24.0f, 0.0f);
   p.balance_strength = clampf(p.balance_strength, 0.0f, 1.0f);
+  /* Both boost and cut limits are standardized as non-negative dB magnitudes. */
   p.max_boost_db = clampf(p.max_boost_db, 0.0f, 12.0f);
+  p.max_cut_db = clampf(p.max_cut_db, 0.0f, 24.0f);
+  p.noise_gate_floor_dbfs = clampf(p.noise_gate_floor_dbfs, -80.0f, -30.0f);
   p.limiter_ceiling_db = clampf(p.limiter_ceiling_db, -6.0f, -0.1f);
   for (uint32_t i = 0; i < SE_EQ_BAND_COUNT; ++i) {
     p.eq_band_gains_db[i] = clampf(p.eq_band_gains_db[i], -12.0f, 12.0f);
@@ -100,25 +106,39 @@ struct SeEngine {
   uint32_t channels = 2;
   uint32_t block_frames = 128;
 
-  /* Control plane (UI thread writes, RT thread wait-free reads) */
-  std::mutex param_writer_mutex;
-  SeqLockBox<SeControlParams> param_box;
+  /*
+   * Control plane:
+   * - Non-RT callers synchronize via param_writer_mutex (single producer to param_tb).
+   * - RT audio thread is the sole consumer of param_tb (strictly wait-free O(1)).
+   */
+  mutable std::mutex param_writer_mutex;
+  TripleBuffer<SeControlParams> param_tb;
   SeControlParams last_written_params{};
 
-  /* Real-time thread private state (touched ONLY by RT callback) */
+  /* Real-time thread private state (accessed ONLY by RT audio callback thread) */
   SeControlParams rt_params{};
-  float rt_env_rms = 0.0f;
+  float rt_fast_env_sq = 0.0f;    /* 20 ms fast activity/gate detector */
+  float rt_slow_env_sq = 0.0f;    /* 300 ms slow program-level tracker (frozen when gated) */
   float rt_dynamic_gain_lin = 1.0f;
   float rt_limiter_gain_lin = 1.0f;
   float rt_input_trim_lin = 1.0f;
   float rt_output_trim_lin = 1.0f;
+  bool rt_gate_open = false;
+  uint32_t rt_gate_hold_samples = 0;
   uint64_t rt_sequence = 0;
   uint64_t rt_frames_processed = 0;
-  uint32_t rt_xrun_count = 0;
   double rt_callback_max_us = 0.0;
 
-  /* Telemetry plane (RT thread writes, UI/telemetry thread reads) */
-  SeqLockBox<SeMeterSnapshot> meter_box;
+  /*
+   * Telemetry plane:
+   * - RT audio thread is the sole producer of meter_tb (strictly wait-free O(1)).
+   * - Non-RT readers (telemetry thread + se_engine_read_meters) synchronize via
+   *   meter_reader_mutex so meter_tb remains strictly single-consumer.
+   * - RT thread NEVER touches meter_reader_mutex.
+   */
+  mutable std::mutex meter_reader_mutex;
+  mutable TripleBuffer<SeMeterSnapshot> meter_tb;
+  std::atomic<uint32_t> xrun_count{0};
   std::atomic<double> reported_latency_ms{0.0};
 
   /* Non-RT telemetry callback thread (models dart:ffi NativeCallable.listener) */
@@ -137,11 +157,16 @@ struct SeEngine {
 static void telemetry_thread_loop(SeEngine* engine) {
   uint64_t last_sent_seq = 0;
   while (engine->telemetry_running.load(std::memory_order_acquire)) {
-    const uint32_t interval = std::max<uint32_t>(10u, engine->meter_interval_ms.load(std::memory_order_relaxed));
+    const uint32_t interval =
+        std::max<uint32_t>(10u, engine->meter_interval_ms.load(std::memory_order_relaxed));
     std::this_thread::sleep_for(std::chrono::milliseconds(interval));
 
     SeMeterSnapshot snap{};
-    if (engine->meter_box.read(snap) && snap.sequence != last_sent_seq) {
+    {
+      std::lock_guard<std::mutex> lock(engine->meter_reader_mutex);
+      snap = engine->meter_tb.consume();
+    }
+    if (snap.sequence != last_sent_seq) {
       SeMeterCallback cb = nullptr;
       void* ud = nullptr;
       {
@@ -177,32 +202,32 @@ static void sim_rt_thread_loop(SeEngine* engine) {
   while (engine->sim_rt_running.load(std::memory_order_acquire)) {
     /*
      * Deterministic stereo test signal:
-     * - 0..0.15 s: quiet speech-like level (-26 dBFS sine)
+     * - 0.00..0.15 s: quiet speech-like level (-26 dBFS sine)
      * - 0.15..0.25 s: loud transient burst (+1 dBFS raw to test limiter)
-     * - 0.25..0.35 s: near-silence (-70 dBFS floor to prove boost gate holds)
+     * - 0.25..0.35 s: near-silence (-70 dBFS floor to prove gate hold/decay)
      * Repeats every 0.35 s.
      */
     for (uint32_t f = 0; f < frames; ++f) {
-      const double cycle_sec = std::fmod(static_cast<double>(total_frames) / static_cast<double>(sr), 0.35);
+      const double cycle_sec =
+          std::fmod(static_cast<double>(total_frames) / static_cast<double>(sr), 0.35);
       float amp = 0.05f; /* ~ -26 dBFS */
       if (cycle_sec >= 0.15 && cycle_sec < 0.25) {
-        amp = 1.12f; /* transient above 0 dBFS to exercise limiter */
+        amp = 1.12f; /* transient above 0 dBFS */
       } else if (cycle_sec >= 0.25) {
-        amp = 0.0003f; /* ~ -70 dBFS noise floor */
+        amp = 0.0003f; /* ~ -70 dBFS floor */
       }
-      const float sample_l = amp * static_cast<float>(std::sin(phase));
-      const float sample_r = amp * static_cast<float>(std::sin(phase * 1.0));
+      const float sample = amp * static_cast<float>(std::sin(phase));
       phase += phase_inc;
       if (phase >= 2.0 * static_cast<double>(kPi)) {
         phase -= 2.0 * static_cast<double>(kPi);
       }
 
-      if (ch == 1) {
-        in_buf[f] = sample_l;
+      if (ch == 1u) {
+        in_buf[f] = sample;
       } else {
-        in_buf[f * ch + 0] = sample_l;
-        in_buf[f * ch + 1] = sample_r;
-        for (uint32_t c = 2; c < ch; ++c) {
+        in_buf[f * ch + 0] = sample;
+        in_buf[f * ch + 1] = sample;
+        for (uint32_t c = 2u; c < ch; ++c) {
           in_buf[f * ch + c] = 0.0f;
         }
       }
@@ -213,8 +238,9 @@ static void sim_rt_thread_loop(SeEngine* engine) {
 
     next_wakeup += block_period;
     const auto now = std::chrono::steady_clock::now();
+    /* Xrun definition for simulated Linux RT loop: missed deadline by > 1 full block period. */
     if (now > next_wakeup + block_period) {
-      engine->rt_xrun_count += 1;
+      engine->xrun_count.fetch_add(1u, std::memory_order_relaxed);
       next_wakeup = now;
     } else {
       std::this_thread::sleep_until(next_wakeup);
@@ -232,10 +258,12 @@ SE_API void se_engine_default_params(SeControlParams* out_params) {
   if (!out_params) return;
   std::memset(out_params, 0, sizeof(SeControlParams));
   out_params->bypass = 0u;
-  out_params->input_trim_db = 0.0f;
-  out_params->output_trim_db = 0.0f;
-  out_params->balance_strength = 0.45f; /* conservative Balanced starting strength */
-  out_params->max_boost_db = 6.0f;      /* capped automatic upward boost */
+  out_params->input_trim_db = -1.0f;           /* Conservative pre-EQ headroom */
+  out_params->output_trim_db = 0.0f;           /* Post-limiter attenuation only (<= 0 dB) */
+  out_params->balance_strength = 0.45f;        /* Conservative Balanced default */
+  out_params->max_boost_db = 6.0f;             /* Non-negative magnitude (+6 dB max boost) */
+  out_params->max_cut_db = 12.0f;              /* Non-negative magnitude (12 dB max cut) */
+  out_params->noise_gate_floor_dbfs = -50.0f;  /* Configurable floor with 3 dB hysteresis */
   out_params->limiter_ceiling_db = -1.0f;
 }
 
@@ -257,7 +285,10 @@ SE_API SeEngine* se_engine_create(uint32_t sample_rate,
   se_engine_default_params(&defaults);
   engine->last_written_params = defaults;
   engine->rt_params = defaults;
-  engine->param_box.write(defaults);
+  engine->rt_input_trim_lin = db_to_linear(defaults.input_trim_db);
+  engine->rt_output_trim_lin = db_to_linear(defaults.output_trim_db);
+  engine->param_tb.publish(defaults);
+  (void)engine->param_tb.consume(); /* Prime consumer slot before any RT thread starts */
 
   SeMeterSnapshot initial{};
   initial.input_peak_dbfs_l = kMinDb;
@@ -269,7 +300,8 @@ SE_API SeEngine* se_engine_create(uint32_t sample_rate,
   initial.reported_latency_ms =
       (1000.0 * static_cast<double>(block_frames)) / static_cast<double>(sample_rate);
   engine->reported_latency_ms.store(initial.reported_latency_ms, std::memory_order_relaxed);
-  engine->meter_box.write(initial);
+  engine->meter_tb.publish(initial);
+  (void)engine->meter_tb.consume(); /* Prime reader slot */
 
   return engine;
 }
@@ -293,23 +325,21 @@ SE_API int32_t se_engine_set_params(SeEngine* engine, const SeControlParams* par
 
   std::lock_guard<std::mutex> lock(engine->param_writer_mutex);
   engine->last_written_params = copy;
-  engine->param_box.write(copy);
+  engine->param_tb.publish(copy);
   return SE_OK;
 }
 
 SE_API int32_t se_engine_get_params(const SeEngine* engine, SeControlParams* out_params) {
   if (!engine || !out_params) return SE_ERR_INVALID_ARG;
-  if (!engine->param_box.read(*out_params)) {
-    return SE_ERR_INTERNAL;
-  }
+  std::lock_guard<std::mutex> lock(engine->param_writer_mutex);
+  *out_params = engine->last_written_params;
   return SE_OK;
 }
 
 SE_API int32_t se_engine_read_meters(const SeEngine* engine, SeMeterSnapshot* out_meters) {
   if (!engine || !out_meters) return SE_ERR_INVALID_ARG;
-  if (!engine->meter_box.read(*out_meters)) {
-    return SE_ERR_INTERNAL;
-  }
+  std::lock_guard<std::mutex> lock(engine->meter_reader_mutex);
+  *out_meters = engine->meter_tb.consume();
   return SE_OK;
 }
 
@@ -347,6 +377,11 @@ SE_API void se_engine_set_reported_latency_ms(SeEngine* engine, double latency_m
   engine->reported_latency_ms.store(std::max(0.0, latency_ms), std::memory_order_relaxed);
 }
 
+SE_API void se_engine_report_xrun(SeEngine* engine) {
+  if (!engine) return;
+  engine->xrun_count.fetch_add(1u, std::memory_order_relaxed);
+}
+
 SE_API void se_engine_process_block(SeEngine* engine,
                                     const float* interleaved_in,
                                     float* interleaved_out,
@@ -357,11 +392,8 @@ SE_API void se_engine_process_block(SeEngine* engine,
 
   const auto t_start = std::chrono::steady_clock::now();
 
-  /* Wait-free parameter fetch: never blocks the real-time audio thread. */
-  SeControlParams latest{};
-  if (engine->param_box.try_read(latest)) {
-    engine->rt_params = latest;
-  }
+  /* Strictly wait-free bounded O(1) parameter fetch via TripleBuffer. */
+  engine->rt_params = engine->param_tb.consume();
   const SeControlParams& p = engine->rt_params;
   const uint32_t ch = engine->channels;
   const float sr = static_cast<float>(engine->sample_rate);
@@ -374,6 +406,7 @@ SE_API void se_engine_process_block(SeEngine* engine,
   double out_sq_sum = 0.0;
   uint32_t in_clip = 0u;
   uint32_t out_clip = 0u;
+  uint32_t gate_active_flag = 0u;
 
   if (p.bypass != 0u) {
     /* Unity bypass: bit-exact copy of input to output. */
@@ -399,33 +432,40 @@ SE_API void se_engine_process_block(SeEngine* engine,
     out_sq_sum = in_sq_sum;
     engine->rt_dynamic_gain_lin = 1.0f;
     engine->rt_limiter_gain_lin = 1.0f;
+    engine->rt_gate_open = false;
+    engine->rt_gate_hold_samples = 0;
   } else {
     /*
-     * Phase 0 minimal stereo-linked signal path proving real parameter control:
-     * headroom trim -> gated bounded stereo-linked leveler -> peak safety limiter -> output trim.
-     * Full 10-band EQ, compressor, and matched-loudness A/B are implemented in Phase 2.
+     * Signal order invariant:
+     *   Input -> Pre-EQ Headroom Trim -> [10-Band EQ in Phase 2]
+     *         -> Bounded Stereo-Linked Adaptive Leveler (with hysteresis + hold + slow unity return)
+     *         -> [Compressor in Phase 2]
+     *         -> Final Safety Limiter (catches peaks after ALL gain-adding stages)
+     *         -> Attenuation-Only Output Trim (<= 0.0 dB; cannot exceed ceiling)
      */
     const float target_in_trim = db_to_linear(p.input_trim_db);
-    const float target_out_trim = db_to_linear(p.output_trim_db);
+    const float target_out_trim = db_to_linear(p.output_trim_db); /* <= 1.0 */
     const float ceiling_lin = db_to_linear(p.limiter_ceiling_db);
 
-    /* Smoothing coefficients (one-pole per sample) */
-    const float trim_alpha = 1.0f - std::exp(-1.0f / (0.010f * sr));       /* 10 ms */
-    const float env_alpha = 1.0f - std::exp(-1.0f / (0.150f * sr));        /* 150 ms RMS follower */
-    const float gain_atk_alpha = 1.0f - std::exp(-1.0f / (0.080f * sr));   /* 80 ms cut */
-    const float gain_rel_alpha = 1.0f - std::exp(-1.0f / (0.400f * sr));   /* 400 ms slow boost */
-    const float lim_rel_alpha = 1.0f - std::exp(-1.0f / (0.060f * sr));    /* 60 ms limiter release */
+    const float trim_alpha = 1.0f - std::exp(-1.0f / (0.010f * sr));           /* 10 ms */
+    const float fast_env_alpha = 1.0f - std::exp(-1.0f / (0.015f * sr));       /* 15 ms fast gate detector */
+    const float slow_env_alpha = 1.0f - std::exp(-1.0f / (0.300f * sr));       /* 300 ms slow leveler tracker */
+    const float gain_atk_alpha = 1.0f - std::exp(-1.0f / (0.080f * sr));       /* 80 ms cut */
+    const float gain_rel_alpha = 1.0f - std::exp(-1.0f / (0.400f * sr));       /* 400 ms boost */
+    const float gate_return_alpha = 1.0f - std::exp(-1.0f / (1.500f * sr));    /* 1500 ms smooth return to 0 dB */
+    const float lim_rel_alpha = 1.0f - std::exp(-1.0f / (0.060f * sr));        /* 60 ms limiter release */
+    const uint32_t hold_limit_samples = static_cast<uint32_t>(0.250f * sr);    /* 250 ms freeze hold */
 
-    /* Target reference -18 dBFS relative level; gate below -55 dBFS so silence never ramps up */
     constexpr float kTargetDb = -18.0f;
-    constexpr float kNoiseGateDb = -55.0f;
-    constexpr float kMaxCutDb = -12.0f;
+    constexpr float kGateHysteresisDb = 3.0f;
+    const float gate_open_db = p.noise_gate_floor_dbfs;
+    const float gate_close_db = p.noise_gate_floor_dbfs - kGateHysteresisDb;
 
     for (uint32_t f = 0; f < frame_count; ++f) {
       engine->rt_input_trim_lin += trim_alpha * (target_in_trim - engine->rt_input_trim_lin);
       engine->rt_output_trim_lin += trim_alpha * (target_out_trim - engine->rt_output_trim_lin);
 
-      /* Measure raw input & linked stereo energy */
+      /* Measure raw input & stereo-linked energy after headroom trim */
       float linked_sq = 0.0f;
       for (uint32_t c = 0; c < ch; ++c) {
         const float raw = interleaved_in[f * ch + c];
@@ -440,41 +480,69 @@ SE_API void se_engine_process_block(SeEngine* engine,
       }
       linked_sq /= static_cast<float>(ch);
 
-      /* Slow envelope follower */
-      engine->rt_env_rms += env_alpha * (linked_sq - engine->rt_env_rms);
-      const float env_db = linear_to_db(std::sqrt(std::max(0.0f, engine->rt_env_rms)));
+      /* Fast activity detector prevents upward pumping during sudden drops to silence */
+      engine->rt_fast_env_sq += fast_env_alpha * (linked_sq - engine->rt_fast_env_sq);
+      const float fast_db = linear_to_db(std::sqrt(std::max(0.0f, engine->rt_fast_env_sq)));
 
-      /* Bounded adaptive dynamic gain (held smoothly toward unity below noise gate) */
-      float desired_gain_db = 0.0f;
-      if (env_db > kNoiseGateDb && p.balance_strength > 0.0f) {
-        desired_gain_db = (kTargetDb - env_db) * p.balance_strength;
-        desired_gain_db = clampf(desired_gain_db, kMaxCutDb, p.max_boost_db);
+      /* Configurable silence/noise-floor gate with 3 dB hysteresis */
+      if (engine->rt_gate_open) {
+        if (fast_db < gate_close_db) {
+          engine->rt_gate_open = false;
+          engine->rt_gate_hold_samples = hold_limit_samples;
+        }
+      } else {
+        if (fast_db >= gate_open_db) {
+          engine->rt_gate_open = true;
+          engine->rt_gate_hold_samples = 0u;
+          /* Seed slow tracker if uninitialized so first active block tracks smoothly */
+          if (engine->rt_slow_env_sq <= kMinLinear * kMinLinear) {
+            engine->rt_slow_env_sq = engine->rt_fast_env_sq;
+          }
+        }
       }
-      const float desired_gain_lin = db_to_linear(desired_gain_db);
-      const float g_alpha = (desired_gain_lin < engine->rt_dynamic_gain_lin)
-                                ? gain_atk_alpha
-                                : gain_rel_alpha;
-      engine->rt_dynamic_gain_lin += g_alpha * (desired_gain_lin - engine->rt_dynamic_gain_lin);
 
-      /* Compute stereo-linked peak after trim + leveler for safety limiter */
-      float max_post_level = 0.0f;
+      if (engine->rt_gate_open && p.balance_strength > 0.0f) {
+        /* Update slow program-level tracker ONLY while activity gate is open */
+        engine->rt_slow_env_sq += slow_env_alpha * (linked_sq - engine->rt_slow_env_sq);
+        const float slow_db = linear_to_db(std::sqrt(std::max(0.0f, engine->rt_slow_env_sq)));
+
+        /* Active bounded leveler: max_cut_db and max_boost_db are non-negative magnitudes */
+        float desired_gain_db = (kTargetDb - slow_db) * p.balance_strength;
+        desired_gain_db = clampf(desired_gain_db, -p.max_cut_db, p.max_boost_db);
+        const float desired_gain_lin = db_to_linear(desired_gain_db);
+        const float g_alpha = (desired_gain_lin < engine->rt_dynamic_gain_lin)
+                                  ? gain_atk_alpha
+                                  : gain_rel_alpha;
+        engine->rt_dynamic_gain_lin += g_alpha * (desired_gain_lin - engine->rt_dynamic_gain_lin);
+      } else {
+        /* Safe silence behavior: freeze slow tracker & gain during hold, then decay smoothly to unity */
+        gate_active_flag = 1u;
+        if (engine->rt_gate_hold_samples > 0u) {
+          engine->rt_gate_hold_samples -= 1u;
+        } else {
+          engine->rt_dynamic_gain_lin += gate_return_alpha * (1.0f - engine->rt_dynamic_gain_lin);
+        }
+      }
+
+      /* Final Safety Limiter AFTER all gain-adding stages */
       const float pre_lim_gain = engine->rt_input_trim_lin * engine->rt_dynamic_gain_lin;
+      float max_post_gain = 0.0f;
       for (uint32_t c = 0; c < ch; ++c) {
         const float v = std::fabs(interleaved_in[f * ch + c] * pre_lim_gain);
-        max_post_level = std::max(max_post_level, v);
+        max_post_gain = std::max(max_post_gain, v);
       }
 
       float target_lim_gain = 1.0f;
-      if (max_post_level > ceiling_lin) {
-        target_lim_gain = ceiling_lin / max_post_level;
+      if (max_post_gain > ceiling_lin) {
+        target_lim_gain = ceiling_lin / max_post_gain;
       }
       if (target_lim_gain < engine->rt_limiter_gain_lin) {
-        engine->rt_limiter_gain_lin = target_lim_gain; /* instant peak catch */
+        engine->rt_limiter_gain_lin = target_lim_gain; /* Instant peak catch */
       } else {
         engine->rt_limiter_gain_lin += lim_rel_alpha * (target_lim_gain - engine->rt_limiter_gain_lin);
       }
 
-      /* Apply ONE identical stereo-linked scalar gain across all channels (preserves stereo image) */
+      /* Single stereo-linked scalar applied identically to all channels; output_trim <= 1.0 */
       const float total_gain = pre_lim_gain * engine->rt_limiter_gain_lin * engine->rt_output_trim_lin;
       for (uint32_t c = 0; c < ch; ++c) {
         const float y = interleaved_in[f * ch + c] * total_gain;
@@ -513,12 +581,14 @@ SE_API void se_engine_process_block(SeEngine* engine,
   snap.input_clipped = in_clip;
   snap.output_clipped = out_clip;
   snap.bypassed = p.bypass;
-  snap.xrun_count = engine->rt_xrun_count;
+  snap.gate_active = gate_active_flag;
+  snap.xrun_count = engine->xrun_count.load(std::memory_order_relaxed);
   snap.callback_last_us = elapsed_us;
   snap.callback_max_us = engine->rt_callback_max_us;
   snap.reported_latency_ms = engine->reported_latency_ms.load(std::memory_order_relaxed);
 
-  engine->meter_box.write(snap);
+  /* Strictly wait-free O(1) publish (never locks, never retries). */
+  engine->meter_tb.publish(snap);
 }
 
 SE_API int32_t se_engine_start_simulated_rt(SeEngine* engine) {

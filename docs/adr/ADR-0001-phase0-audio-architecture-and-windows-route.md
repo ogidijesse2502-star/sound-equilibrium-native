@@ -1,309 +1,283 @@
-# ADR-0001: Sound Equilibrium Audio Engine Architecture & Windows Route Decision
+# ADR-0001 (Amended): Sound Equilibrium Audio Engine Architecture & Windows Route Decision
 
-- **Status:** Proposed — Pending Live Windows 10/11 Hardware Verification Gate
-- **Date:** 2026-11-27
+- **Status:** Amended after Phase 0 Architecture Review — **Phase 5 Strictly Gated** on Live Windows 10/11 End-to-End Hardware Verification
+- **Date:** 2026-11-27 (Revision 2)
 - **Phase:** Phase 0 (Feasibility & Architecture Gate)
 - **Primary Target:** Windows 10/11 (x64)
 - **Secondary Feature Slices:** Android, Web
 
 ---
 
-## 1. Executive Summary & Phase 0 Gate Verdict
+## 1. Claim Status Taxonomy & Master Verification Matrix
 
-**Architectural Choice:**
-1. **Shared Portable DSP & Engine Core (C++17 behind a Versioned C ABI `se_engine.h`):** All real-time audio processing (10-band EQ, bounded adaptive leveler, compressor, peak safety limiter, metering, dry/wet bypass, and bounded lock-free recording taps) runs in platform-independent C++17 outside Flutter UI code.
-2. **Flutter ↔ Native Boundary (`dart:ffi` + Lock-Free Telemetry):** Control parameters cross from Flutter to the real-time callback via a wait-free sequence lock (`SeqLockBox`). Meters publish wait-free from the real-time thread and are forwarded to Flutter from a dedicated 30 Hz non-real-time telemetry thread compatible with Dart 3.1+ `NativeCallable.listener` (zero locks, zero allocations, zero Dart VM calls on the real-time audio thread).
-3. **Windows Native Audio Layer:** Direct **WASAPI (`IAudioClient3` low-latency shared mode with `IAudioClient` 10 ms fallback)** for capture, playback, and explicitly separated loopback capture (`AUDCLNT_STREAMFLAGS_LOOPBACK`).
-4. **Windows Whole-Computer Live Processing Route (Phase 5):** **Virtual Playback Endpoint + Native WASAPI Capture-to-Render Bridge** (Desktop Apps → Virtual Playback Endpoint → Engine captures paired Virtual Capture Endpoint → DSP Core → Selected Physical Output).
-   - Abstracted behind a `VirtualEndpointProvider` interface.
-   - **Recommended initial provisioning:** Guided detection & explicit user setup of an already Microsoft-signed Virtual Audio Endpoint (such as user-installed VB-CABLE, respecting VB-Audio's donationware/licensing terms) to avoid blocking the initial release on an Extended Validation (EV) code-signing certificate, Windows Hardware Developer Program enrollment, and WHQL/HLK certification.
-   - **Upgrade path:** Replace or supplement with a first-party EV + Microsoft-signed virtual audio driver (derived from a stripped, HLK-passing SysVAD/PortCls implementation) when commercial signing budget is secured.
+Every engineering claim in this ADR carries one of four explicit statuses:
 
-**Honest Phase 0 Gate Verdict:**
-- **PROVEN IN SANDBOX:** Portable C++17 engine boundary, wait-free control/meter seqlock, bit-exact unity bypass, stereo-linked gain & peak safety ceiling limiter, silence noise-floor boost gate, C-ABI FFI shared-library loading, and off-RT async telemetry callbacks (`0.60 µs` typical / `21.96 µs` max callback time vs `2,667 µs` 128-frame @ 48 kHz budget, `0` xruns).
-- **BLOCKED / NOT RUN IN SANDBOX:** Live Windows 10/11 WASAPI compilation and end-to-end desktop audio hardware routing (`wasapi_route_prototype.cpp`) could **not** be executed because this build environment runs **Linux x86_64** with no Windows OS, no WASAPI audio stack, no Visual Studio/WDK, and no EV code-signing certificate.
-- **Decision Gate Rule:** **Do not advertise or begin Phase 5 (Windows whole-computer live processing)** until `prototypes/phase0/windows_wasapi_route` is compiled and verified end-to-end on a Windows 10/11 host (see `docs/PHASE0_VERIFICATION.md`).
-- **Smallest Honest First Release (Fallback Scope):** If Windows virtual-endpoint provisioning or signing remains gated, ship **Phases 1–4**: Room Analyzer + Live Microphone/Line-In Dynamic Balancing & Headphone Monitoring + Local WAV Recording (Raw / Processed / Paired) + Windows Selected-Output Loopback Recording (explicitly labeled **Capture/Record Only — Not System-Wide Live Processing**).
+- **`verified`**: Compiled, executed, and observed directly in the current environment with reproducible commands and captured output.
+- **`source-reviewed`**: Inspected directly in primary documentation or pinned upstream source code (not runtime-executed here).
+- **`pending Windows verification`**: Prototype source and test protocol exist, but require a Windows 10/11 hardware host with Visual Studio / Windows SDK and active audio endpoints to compile and verify.
+- **`blocked`**: Cannot be executed in the current Linux sandbox due to missing OS/SDK/toolchain/signing prerequisites.
+
+| Area / Claim | Status | Basis / Reference |
+|---|---|---|
+| Portable C++17 engine core compiles cleanly (`-Wall -Wextra -Werror`) and exports C ABI `v1` (`se_engine.h`) | **`verified`** | Built & run on Linux x64 (`g++ 14.2.0`); see Section 9 & `docs/PHASE0_VERIFICATION.md` |
+| Lock-free `TripleBuffer<T>` control/meter exchange is C++17 race-free, bounded O(1), and non-blocking on RT thread | **`verified`** | Formal C++17 memory-model proof (Section 3.3) + ThreadSanitizer (`-fsanitize=thread`) & ASan/UBSan stress pass |
+| Unity bypass, stereo-linked gain, non-negative `maxCutDb`/`maxBoostDb`, dual-detector silence gate hold/decay, and post-gain limiter ceiling invariant | **`verified`** | Automated C++17 unit tests in `tests/test_engine_boundary.cpp` |
+| Cross-language C-ABI shared-library loading & off-RT async listener callback (`ctypes` modeling `NativeCallable.listener`) | **`verified`** | `tests/test_ffi_ctypes.py` against `libse_engine.so` |
+| Linux-only DSP block throughput (100,000 blocks) & 5.0 s simulated-RT run | **`verified`** | Executed on Linux container (`make bench`); strictly separated from Windows hardware latency (Section 9) |
+| Microsoft EV certificate, Partner Center registration, Attestation vs WHCP/HLK, and Preproduction signing rules | **`source-reviewed`** | Inspected directly on Microsoft Learn (`hardware-program-register`, `code-signing-reqs` updated 2026-04-14, `driver-signing-offerings`, `code-signing-attestation`) |
+| Microsoft SysVAD sample behavior (`savedata.cpp` wave logging path & HLK offload/loopback exceptions) | **`source-reviewed`** | Inspected directly at pinned `microsoft/Windows-driver-samples` commit `1fd430c78971c31b624b0773bbea825d8b480d55` |
+| Candidate library licenses (WASAPI OS SDK, `miniaudio` MIT-0/PD, `PortAudio` MIT, Google `Oboe` Apache-2.0, VB-CABLE Donationware/Commercial) | **`source-reviewed`** | Primary license headers / official licensing pages |
+| Windows WASAPI prototype (`wasapi_route_prototype.cpp`) runtime `IAudioClient3::GetSharedModeEnginePeriod` query, bridge routing, and loopback-only separation | **`source-reviewed`** / **`pending Windows verification`** | C++17 source prepared; cannot compile or run without Windows 10/11 + Windows SDK |
+| Dart `dart:ffi` `NativeCallable.listener` binding (`se_engine_ffi.dart`) execution in Flutter desktop runner | **`source-reviewed`** / **`blocked`** | Static contract reviewed against `se_engine.h`; Flutter/Dart SDK not installed in Linux sandbox |
+| Provisional Virtual-Endpoint (e.g., VB-CABLE) route: licensing clearance, install/uninstall, app-crash recovery, device unplug/replug, reboot/sleep, bypass, restore, and end-to-end latency | **`pending Windows verification`** / **`blocked`** | No Windows 10/11 host, virtual audio endpoint driver, or physical audio loopback rig in sandbox |
+| First-party EV/WHCP-signed Windows virtual audio driver | **`blocked`** | Requires EV certificate, Entra ID org enrollment in Windows Hardware Developer Program, WDK build, and HLK/WHCP certification |
 
 ---
 
-## 2. Windows Whole-Computer Audio Route Comparison
+## 2. Phase Gating Decision & Whether Phases 1–4 Can Proceed Independently
 
-Desktop applications on Windows send audio to a Render Endpoint managed by the Windows Audio Engine (`audiodg.exe`). To process *what applications play* before it reaches physical speakers/headphones — without doubled audio or echo — four architectural options were evaluated:
+1. **Phase 5 (Windows Whole-Computer Live Processing) remains STRICTLY GATED.** No system-wide Windows processing feature may be built into product screens or advertised until `prototypes/phase0/windows_wasapi_route` and the provisional virtual-endpoint lifecycle checklist (Section 4.2) pass end-to-end on real Windows 10/11 hardware.
+2. **Can Phases 1–4 proceed independently?** **YES — with explicit verification boundaries:**
+   - **Phases 1–3** (clean Flutter application shell, Room Analyzer, portable C++17 10-band EQ + adaptive leveler + compressor + limiter + matched-loudness A/B, and versioned `SoundProfile` v1 persistence + 6 factory profiles + Custom editor) and **Phase 4 Microphone/Line WAV recording** (bounded lock-free queue + worker thread + `.meta.json` sidecar) have **zero architectural dependency** on the Phase 5 whole-computer virtual endpoint route.
+   - **Required honesty boundary during Phases 1–4:** Any platform-native feature requiring Windows WASAPI hardware (live mic monitoring in Phase 2, selected-output loopback recording in Phase 4) or Flutter desktop execution (`dart:ffi`) must remain explicitly marked **`pending Windows verification`** until compiled and verified on a Windows 10/11 host with Flutter and Visual Studio.
+3. **Smallest Honest First Release (Fallback Scope if Phase 5 remains gated):** Ship Phases 1–4 only — Room Analyzer (relative dBFS) + Live Mic/Line Dynamic Balancing & Headphone Monitoring + Local WAV Recording (Raw / Processed / Paired) + Windows Selected-Output Loopback Recording (clearly labeled **Capture / Record Only — Not System-Wide Processing**).
 
-| Criterion | Option A: First-Party Virtual Audio Driver (SysVAD/PortCls) | Option B (CHOSEN for Initial Phase 5): Guided Microsoft-Signed Virtual Endpoint + WASAPI Bridge | Option C (REJECTED): Windows Audio Processing Object (APO — SFX/MFX/EFX) | Option D (REJECTED for Live Processing; ACCEPTED for Phase 4 Recording): WASAPI Loopback Only |
+---
+
+## 3. Flutter ↔ Native Boundary & Race-Free Concurrency Design
+
+### 3.1 Why `SeqLockBox` Was Replaced (`verified`)
+
+The initial Phase 0 prototype used a `SeqLockBox<T>` that performed concurrent non-atomic reads (`T tmp = data_`) alongside non-atomic writes (`data_ = value`) guarded by sequence counters and fences. Under the C++17 memory model (`[intro.races]`), concurrent non-atomic access to the same memory location where at least one access is a write is **formally a data race (Undefined Behavior)** — even if torn reads are subsequently discarded.
+
+### 3.2 Replacement: Formally Race-Free, Wait-Free Bounded O(1) `TripleBuffer<T>` (`verified`)
+
+`prototypes/phase0/engine_boundary/src/se_engine.cpp` replaces `SeqLockBox<T>` with a **Single-Producer / Single-Consumer `TripleBuffer<T>`**:
+
+- **Storage:** Three disjoint cache-line-aligned slots `T slots_[3]` plus one `std::atomic<uint8_t> shared_` (bits `0..1` hold the middle slot index in `{0, 1, 2}`; bit `2` is `kDirtyBit`), producer-owned `uint8_t write_idx_`, and consumer-owned `uint8_t read_idx_`.
+- **Ownership Invariant:** At every instant, `{write_idx_, shared_ & 0x03, read_idx_}` is a permutation of `{0, 1, 2}`.
+- **Producer `publish(const T& value)`:**
+  1. Writes `slots_[write_idx_] = value` (exclusive access — neither `read_idx_` nor `shared_` references `write_idx_`).
+  2. Executes a single `shared_.exchange(write_idx_ | kDirtyBit, std::memory_order_acq_rel)` and assigns `write_idx_ = prev & 0x03`.
+- **Consumer `consume()`:**
+  1. Performs a single relaxed load `shared_.load(std::memory_order_relaxed)`.
+  2. If `kDirtyBit` is set, executes a single `shared_.exchange(read_idx_, std::memory_order_acq_rel)` and assigns `read_idx_ = prev & 0x03`.
+  3. Returns `const T&` to `slots_[read_idx_]` (exclusive access).
+
+### 3.3 C++17 Memory-Model Race-Freedom & Bounded RT Proof (`verified`)
+
+1. **Bounded & Non-Blocking on RT Audio Thread:** Both `param_tb.consume()` (called at start of `se_engine_process_block`) and `meter_tb.publish(snap)` (called at end of `se_engine_process_block`) execute **at most one atomic `exchange`**, with **zero mutexes, zero spin loops, zero CAS retry loops, zero heap allocations, and zero syscalls**. Execution is strictly **wait-free O(1)**.
+2. **All Concurrently Accessed Fields Are Race-Free:**
+   - `param_tb`: Non-RT UI callers serialize writes under `param_writer_mutex` (establishing single-producer ordering); the RT thread is the sole consumer. `se_engine_get_params()` reads `last_written_params` under `param_writer_mutex` without touching `param_tb` consumer slots.
+   - `meter_tb`: The RT thread is the sole producer (`meter_tb.publish()` touches zero mutexes). Non-RT readers (`se_engine_read_meters()` and the 30 Hz telemetry thread) serialize `meter_tb.consume()` under `meter_reader_mutex` (establishing single-consumer ordering).
+   - Every other cross-thread scalar (`xrun_count`, `reported_latency_ms`, `meter_interval_ms`, `telemetry_running`, `sim_rt_running`) is `std::atomic<T>`.
+   - Release-acquire synchronization on `shared_.exchange(..., std::memory_order_acq_rel)` establishes formal *synchronizes-with* / *happens-before* edges across every slot transfer, ensuring producer writes happen-before consumer reads and consumer reads happen-before subsequent slot reuse by the producer.
+3. **Empirical Sanitizer Verification (`verified`):** Compiled and passed `make tsan` (`-fsanitize=thread`) and `make asan` (`-fsanitize=address,undefined`) under multi-threaded concurrent stress (`test_concurrent_race_free_stress`: 2 concurrent param-writer threads + 1 meter-polling reader thread + 30 Hz telemetry thread + simulated RT audio thread) with **zero data races and zero UB**.
+
+### 3.4 Threading Diagram
+
+```text
+Flutter UI Isolate (Dart)
+  ├── se_engine_set_params() ──► [param_writer_mutex] ──► TripleBuffer<SeControlParams>::publish()
+  │                                                               │ (wait-free O(1) acq_rel)
+  │                                                               ▼
+  │                                        RT Audio Callback Thread (ZERO locks/allocs/Dart calls)
+  │                                          se_engine_process_block()
+  │                                                               │ (wait-free O(1) acq_rel)
+  │                                                               ▼
+  └── NativeCallable.listener ◄── 30 Hz Telemetry Thread ◄── [meter_reader_mutex] ◄── TripleBuffer<SeMeterSnapshot>
+      (non-RT thread only)                                   ▲
+                                   se_engine_read_meters() ──┘
+```
+
+---
+
+## 4. Windows Whole-Computer Audio Route Comparison & Provisional Status
+
+### 4.1 Route Comparison (`source-reviewed`)
+
+| Criterion | Option A: First-Party Virtual Audio Driver (SysVAD/PortCls) | Option B (PROVISIONAL Target for Phase 5): User-Consented Signed Virtual Endpoint + WASAPI Bridge | Option C (REJECTED): Windows Audio Processing Object (APO — SFX/MFX/EFX) | Option D (REJECTED for Live Processing; ACCEPTED for Phase 4 Recording): WASAPI Loopback |
 |---|---|---|---|---|
-| **Processes what desktop apps hear?** | **Yes** — apps render to virtual speaker; engine processes once and renders to physical output. | **Yes** — identical topology to Option A via signed virtual cable endpoint. | **Yes** — runs inline inside `audiodg.exe` on physical endpoint. | **No** — taps post-mix audio *after* it is already heading to physical speakers. Replaying causes echo/doubling/feedback. |
-| **Installation & Signing Gate** | **Hard blocker without budget:** Windows 10/11 x64 with Secure Boot requires an **EV Code Signing Certificate**, Windows Hardware Developer Program (Partner Center) account, and Microsoft Attestation Signing (direct installer) or WHQL/HLK (Windows Update). Stock Microsoft SysVAD sample has known HLK failures and logs audio to `C:\STREAM_HOST_*.wav` by default (must be stripped). Test signing (`bcdedit /set testsigning on`) disables Secure Boot and triggers game anti-cheat blocks. | **Immediately shippable on Secure Boot & HVCI:** Uses an existing Microsoft-signed virtual audio driver installed with explicit user consent (e.g., VB-CABLE). Zero test-signing mode, zero anti-cheat conflict. Licensing terms must be followed strictly (see Section 6). | **Severe distribution friction:** Officially requires signed Driver/Extension INF + Windows 11 CAPX compliance + HLK (`Device.Audio.APO.WinPEConformance`), and an ISV cannot freely bind Extension INFs to arbitrary third-party hardware IDs via Windows Update. Unofficial registry injection (Equalizer APO style) requires `DisableProtectedAudioDG = 1` (breaks DRM/protected audio), modifies `HKLM\...\MMDevices\...\FxProperties`, and breaks across Windows/Realtek/Dolby driver updates. | **None** — standard user-mode WASAPI API (`AUDCLNT_STREAMFLAGS_LOOPBACK`). |
-| **User Privileges** | Admin required for driver install/uninstall. | Admin required once during third-party virtual cable install; normal user thereafter. | Admin required for COM registration + `HKLM` registry/INF changes + Audio Service restart. | Standard user. |
-| **Bypass & Restore Safety** | High: instant unity bypass in engine; restore recorded previous default playback device on exit/recovery. | High: instant unity bypass in engine; restore recorded previous default playback device on exit/recovery; app never silently switches Windows defaults. | Medium/Risky: crashing or misconfiguring an APO in `audiodg.exe` can silence the physical endpoint until registry keys are restored and `audiosrv` restarted. | N/A (read-only capture). |
-| **Added Latency** | ~10–25 ms typical (capture + SPSC ring + render; lower with `IAudioClient3`). | ~10–25 ms typical (capture + SPSC ring + render; lower with `IAudioClient3`). | Lowest (~3–10 ms inline inside `audiodg.exe`). | Capture latency only (no playback). |
-| **Compatibility with Vendor Audio Suites (Realtek/Dolby/Nahimic)** | Clean isolation — does not chain or collide with vendor APOs on physical hardware. | Clean isolation — does not chain or collide with vendor APOs on physical hardware. | High clash risk — only one LFX/GFX (or ordered SFX/MFX/EFX) chain per endpoint; vendor driver updates frequently overwrite `FxProperties`. | Compatible. |
+| **Processes what desktop apps hear?** | Yes (apps → virtual output → engine → physical output). | Yes (identical topology via signed virtual cable). | Yes (runs inline inside `audiodg.exe`). | **No** — taps post-mix playback heading to physical speakers; replaying causes echo/feedback. |
+| **Signing & Distribution Gate (`source-reviewed`)** | Requires EV cert + Microsoft Entra ID Partner Center Hardware enrollment + WHCP/HLK certification for production/Windows Update (Attestation is testing-only). See Section 5. | Relies on an existing Microsoft-signed virtual audio cable (e.g., VB-CABLE). **NOT release-ready until licensing, install, crash recovery, device-change, reboot, bypass, and restore are verified on Windows.** | Official Windows 11 APOs require CAPX API compliance + HLK (`Device.Audio.APO.WinPEConformance`) and cannot freely target arbitrary third-party hardware IDs via Extension INF. Unofficial registry injection requires `DisableProtectedAudioDG = 1` (breaks DRM/protected audio) and clashes with vendor APOs. | Standard user-mode WASAPI (`AUDCLNT_STREAMFLAGS_LOOPBACK`). |
+| **Bypass & Recovery Risk** | Clean engine bypass + default-device restore; still requires crash-recovery handling if app terminates while virtual device is Windows default. | Clean engine bypass + default-device restore; **must prove app-crash recovery & reboot behavior** (if app dies while virtual cable is Windows default, playback is silent until restored). | High risk: broken COM/registry state in `audiodg.exe` can silence physical endpoints until registry keys are restored and `audiosrv` restarted. | Read-only capture (no routing change). |
 
-### Why Option B (with Upgrade Path to Option A) Wins
+### 4.2 Provisional Status of the VB-CABLE / Virtual-Endpoint Route (`pending Windows verification`)
 
-1. **Zero Security Degradation:** Never sets `DisableProtectedAudioDG = 1`, never asks users to turn off Secure Boot or enable Windows Test Signing.
-2. **Honest Recoverability:** Physical speakers/headphones remain untouched at the OS driver level. Restoring normal audio is always a deterministic switch back to the saved physical render endpoint (plus in-engine unity bypass).
-3. **Architecture Reuse:** The exact same C++17 WASAPI Bridge (`capture -> SPSC ring -> se_engine_process_block -> render`) handles Microphone/Line-in monitoring (Phase 2), Virtual Cable system routing (Phase 5), and seamlessly supports a future first-party EV/WHQL-signed virtual driver (Option A) with zero UI or DSP rewrite.
+The VB-CABLE virtual-endpoint route is **explicitly PROVISIONAL — NOT release-ready**. Before Phase 5 may be authorized or marketed, **all seven** of the following gates must be exercised and passed on Windows 10/11 hardware:
 
----
-
-## 3. Signal Flow & Threading Architecture
-
-### 3.1 Three Strictly Separated Signal Routes
-
-```text
-ROUTE 1 — Microphone / Line-In Live Balance & Monitoring (Windows, Android, Web where supported)
-  Selected Mic / Line Input
-     ├── [Tap A: Raw Meter / Raw WAV Queue (optional)]
-     ├── [Room Analyzer FFT Ring (when Room Analyzer workspace active)]
-     └── Headroom Trim -> 10-Band EQ -> Bounded Adaptive Leveler -> Compressor -> Peak Limiter -> Output Trim
-                                                               ├── [Tap B: Processed Meter / Processed WAV Queue]
-                                                               └── Selected Physical Output (Bypass = Dry Unity Copy)
-
-ROUTE 2 — Windows Loopback Capture ONLY (Phase 4 — Explicitly Labeled "Capture / Record Only")
-  Selected Windows Render Endpoint (AUDCLNT_STREAMFLAGS_LOOPBACK)
-     ├── [Raw Loopback Meter / Raw WAV Queue]
-     └── Optional Offline/Record-Tap DSP -> [Processed WAV Queue]
-     (STRUCTURALLY ZERO RENDER OUTPUT — prevents echo, doubling, and acoustic feedback)
-
-ROUTE 3 — Windows Whole-Computer Live Processing (Phase 5 — Gated on Live Windows Verification)
-  Desktop Applications
-     └──► Virtual Playback Endpoint (e.g., Virtual Cable Input — user-consented setup)
-            └──► Paired Virtual Capture Endpoint (e.g., Virtual Cable Output)
-                   └──► WASAPI Capture Thread (MMCSS "Pro Audio")
-                          └──► Lock-Free SPSC Drift Ring
-                                 └──► WASAPI Render Thread (MMCSS "Pro Audio")
-                                        └──► se_engine_process_block() [Headroom -> EQ -> Leveler -> Comp -> Limiter -> Trim]
-                                               ├── [Optional Recording Tap -> Bounded SPSC Queue -> Disk Writer Thread]
-                                               └──► Selected Physical Speakers / Headphones
-```
-
-### 3.2 Real-Time Threading & Flutter FFI Boundary
-
-```text
-┌────────────────────────────────────────────────────────────────────────────┐
-│ Flutter UI Isolate (Dart)                                                  │
-│  - Widgets render immutable state only (no audio buffers, no DSP)          │
-│  - Writes SeControlParams via dart:ffi -> se_engine_set_params()           │
-│  - Receives SeMeterSnapshot via NativeCallable.listener (30 Hz) or polling │
-└───────────────────┬────────────────────────────────────▲───────────────────┘
-                    │ C ABI (se_engine.h v1)             │ Non-RT Telemetry Thread (30 Hz)
-                    ▼                                    │ (reads SeqLockBox<SeMeterSnapshot>)
-┌───────────────────────────────────────┐                │
-│ Wait-Free Control SeqLockBox          │                │
-└───────────────────┬───────────────────┘                │
-                    │ try_read() (WAIT-FREE)             │ write() (WAIT-FREE)
-                    ▼                                    │
-┌────────────────────────────────────────────────────────────────────────────┐
-│ Native Real-Time Audio Callback Thread (WASAPI MMCSS / Oboe / AudioWorklet)│
-│  CONTRACT: ZERO mutexes, ZERO heap allocs, ZERO disk I/O, ZERO Dart calls  │
-│  - Runs se_engine_process_block()                                          │
-│  - Copies raw/processed frames into bounded lock-free Recording SPSC Queue │
-└───────────────────────────────────────┬────────────────────────────────────┘
-                                        │ lock-free pop (non-blocking; counts dropouts on overflow)
-                                        ▼
-┌────────────────────────────────────────────────────────────────────────────┐
-│ Recording Worker Thread (Phase 4)                                          │
-│  - Writes WAV PCM chunks & periodic header updates + JSON sidecar metadata │
-└────────────────────────────────────────────────────────────────────────────┘
-```
+1. **Licensing clearance:** Legal/distribution compliance with VB-Audio licensing (`source-reviewed` at `https://vb-audio.com/Services/licensing.htm`: VB-CABLE is Donationware; AS-IS distribution is permitted only when end users clearly see VB-CABLE as a VB-Audio application and can donate/license; professional/organizational deployments require volume licenses; VB-CABLE A+B/C+D cannot be bundled). No silent bundling or rebranding.
+2. **Clean install & uninstall:** Verified on Windows 10 and Windows 11 (x64) with Secure Boot and HVCI enabled.
+3. **App-crash / forced-kill recovery:** Kill Sound Equilibrium via Task Manager (`taskkill /F`) while Windows default output is routed to the virtual cable. Document exact recovery architecture (e.g., lightweight external watchdog or explicit startup-recovery + tray/manual restore flow so the user is never stranded with silent audio).
+4. **Device changes (`IMMNotificationClient`):** Unplug/disable USB/Bluetooth/HDMI speakers mid-stream, confirm clean stop without deadlock, replug, and verify recovery.
+5. **Reboot & sleep/hibernate resume:** Verify Windows playback state after reboot/wake when Sound Equilibrium is not running (must not leave the PC silently routed to an unbridged virtual cable).
+6. **Instant unity bypass:** Verify audible dry passthrough without clicks or doubled playback.
+7. **Restore-previous-devices:** Verify deterministic rollback to the user's pre-session physical playback endpoint.
 
 ---
 
-## 4. Platform Capability Matrix
+## 5. Clarified Microsoft EV Certificate, Driver Submission & Pinned SysVAD Analysis (`source-reviewed`)
 
-Every platform exposes **only** capabilities backed by its native audio APIs; unsupported controls must be disabled with an explicit reason.
+### 5.1 Current Microsoft Driver Signing Requirements (`source-reviewed`)
+
+Verified directly against Microsoft Learn (`hardware-program-register`, `code-signing-reqs` last updated `2026-04-14`, `driver-signing-offerings`, `code-signing-attestation`):
+
+1. **Hardware Developer Program Enrollment (`hardware-program-register`):**
+   - Requires an organization Microsoft Entra ID **global administrator** account, a designated **legal contact** able to sign agreements, company identity/D-U-N-S verification, and uploading a valid **Extended Validation (EV) code-signing certificate** from a Microsoft-approved CA.
+2. **Certificate Usage on Submissions (`code-signing-reqs`):**
+   - The Partner Center Hardware dashboard account **must have at least one valid EV certificate associated with it** at the time of submission (required for both Attestation and WHCP submissions).
+   - While Microsoft strongly recommends signing individual submissions with an EV certificate, individual CAB/HLKX submissions may be signed with any SHA-2 (`/fd sha256`) Authenticode certificate registered to the Partner Center account.
+3. **Production vs. Testing Signing Offerings (`driver-signing-offerings`, `code-signing-attestation`):**
+   - **WHCP (HLK-tested & dashboard-signed):** Recommended for production public releases and **required** to publish drivers to **Windows Update for retail audiences**. Produces a Windows Certified driver trusted across supported OS versions.
+   - **Attestation Signing:** Officially positioned by Microsoft **for testing scenarios only** (Windows 10 Desktop and later; no HLK test run required). Attestation-signed drivers **cannot be published to retail Windows Update** (only test flights via **CoDev** or **Test Registry Key / Surface SSRK**), are **not Windows Certified**, do not support DUA, and do not emit ELAM or Windows Hello PE attributes.
+   - **Preproduction Signing:** Allows early bring-up with Secure Boot and HVCI enabled **only on explicitly provisioned test devices**; not trusted on retail machines.
+
+### 5.2 Pinned SysVAD Sample Audit (`source-reviewed`)
+
+- **Repository:** `https://github.com/microsoft/Windows-driver-samples`
+- **Pinned Commit:** **`1fd430c78971c31b624b0773bbea825d8b480d55`** (committed `2025-01-15T17:32:38Z`, `[audio/sysvad] Use C++17 (#1247)`)
+- **Inspected file behavior at pinned commit:**
+  - `audio/sysvad/savedata.cpp` (lines 40–44): `CSaveData` writes host/offload audio streams to disk under `\DriverData\Audio_Samples\Sysvad\STREAM...` (`DEFAULT_FILE_FOLDER1 = L"\\DriverData\\Audio_Samples"`, `DEFAULT_FILE_FOLDER2 = L"\\DriverData\\Audio_Samples\\Sysvad"`, `DEFAULT_FILE_NAME = L"\\DriverData\\Audio_Samples\\Sysvad\\STREAM"`, `HOST`/`OFFLOAD` suffixes) via `ZwCreateFile`/`ZwWriteFile`. Any production derivative must strip all kernel disk-writing code for privacy and compliance. *(Corrects an inaccurate secondary-source path cited in Revision 1.)*
+  - `audio/sysvad/README.md` (HLK testing section): Explicitly documents that SysVAD does not implement real audio mixing, simulates capture/loopback by generating a sine tone, and is **expected to fail the HLK Hardware Offload of Audio Processing Test** on offload endpoints (missing mixer/volume/mute/peak meter nodes) and loopback endpoints (sine tone instead of real stream mixing).
+  - `audio/sysvad/README.md` (Setup the target computer): Manual deployment of unsigned/test-signed builds requires `bcdedit /set TESTSIGNING ON` and suspending Secure Boot/BitLocker — strictly a development/test workflow, unsuitable for retail users.
+
+---
+
+## 6. DSP Architecture Review: Silence Gate, Sign Conventions, EQ Headroom & Limiter Order
+
+### 6.1 Sign Conventions (`verified` in `se_engine.h` / `se_engine.cpp`)
+
+To eliminate mixed-sign errors across UI, JSON serialization, and DSP:
+- **`maxBoostDb >= 0.0`** (`[0.0, 12.0]` dB): non-negative magnitude of maximum upward dynamic gain.
+- **`maxCutDb >= 0.0`** (`[0.0, 24.0]` dB): non-negative magnitude of maximum downward dynamic attenuation (applied internally as `clamp(desired_gain_db, -max_cut_db, +max_boost_db)`).
+- **`outputTrimDb <= 0.0`** (`[-24.0, 0.0]` dB): attenuation-only post-limiter trim.
+
+### 6.2 Replacing Fixed `-55 dBFS` Gate with Dual-Detector Activity-Gated Silence Handling (`verified`)
+
+A fixed `-55 dBFS` threshold fails in two common cases: (a) quiet acoustic/mic signals dipping below `-55 dBFS` lose leveling abruptly, and (b) noisy laptop/room mics with `-48 dBFS` ambient floor sit above `-55 dBFS` and get boosted during pauses. Furthermore, using only a slow RMS follower for gating causes upward gain pumping while the slow envelope decays into silence.
+
+**Amended Specification (implemented in `se_engine.cpp` and verified by `test_silence_gate_hysteresis_and_smooth_decay`):**
+1. **Configurable floor:** `noise_gate_floor_dbfs` exposed in `SeControlParams` (`[-80.0, -30.0]` dBFS, conservative default `-50.0 dBFS`, editable in Advanced controls).
+2. **Dual-time-constant detector:**
+   - **Fast activity detector (`15 ms` RMS)** controls gate open/close with **`3.0 dB` hysteresis** (opens at `>= floor`, closes at `< floor - 3.0 dB`). Prevents chattering on borderline signals and closes before the slow leveler can pump decaying tails.
+   - **Slow program-level tracker (`300 ms` RMS)** drives leveler gain **and freezes immediately when the gate closes**, so pauses never drag the loudness estimate downward.
+3. **Safe silence behavior:**
+   - Below gate floor, hold current gain frozen for **`250 ms`** (prevents syllable-gap pumping on natural speech).
+   - If silence continues past `250 ms`, smoothly decay `dynamic_gain_lin` toward **`1.0` (`0 dB` unity)** with a **`1500 ms` time constant** — zero clicks, zero runaway boost in silence or ambient noise.
+
+### 6.3 Positive EQ Headroom & Post-Gain Limiter Ordering (`verified` invariant; EQ biquad bank deferred to Phase 2)
+
+```text
+Selected Input (float32)
+  └──► Pre-EQ Headroom Trim ([-24, +12] dB)
+         └──► 10-Band EQ ([-12, +12] dB per band; Phase 2 float32 biquads)
+                └──► Bounded Stereo-Linked Adaptive Leveler ([-maxCutDb, +maxBoostDb])
+                       └──► Stereo-Linked Compressor (Phase 2)
+                              └──► FINAL SAFETY LIMITER (ceiling [-6.0, -0.1] dBFS)
+                                     └──► Attenuation-Only Output Trim ([-24.0, 0.0] dB)
+                                            └──► Output
+```
+
+**Enforced Invariants:**
+1. **Internal 32-bit float headroom:** All internal DSP operates in IEEE `float32`, preventing intermediate integer clipping when positive EQ boosts (`+6` to `+12 dB`) sum on hot input signals.
+2. **Pre-EQ Headroom Management:** Default `input_trim_db = -1.0 dB`; in Phase 2/3, factory profiles with positive EQ bands carry explicit conservative `headroomTrimDb`, and custom EQ editing will expose pre-EQ headroom + intermediate post-EQ peak telemetry so users see when positive EQ drives the limiter hard.
+3. **Post-Gain Limiter Invariant (`verified`):** Every stage capable of adding positive gain (input trim, positive EQ bands, leveler upward boost, compressor makeup gain) sits **strictly before** the Final Safety Limiter. Post-limiter `output_trim_db` is clamped to **`<= 0.0 dB`** (attenuation only, e.g., for loudness-matched A/B attenuation), guaranteeing that processed output peaks never exceed `limiter_ceiling_db` (verified by `test_stereo_link_and_post_gain_limiter_invariant`, including `+12 dB` input trim and attempted `+6 dB` output trim).
+
+---
+
+## 7. Platform Capability Matrix & Core Data Model
+
+### 7.1 Platform Capability Matrix (`source-reviewed`)
 
 | Capability | Windows 10/11 (Primary) | Android (Slice) | Web (Slice) | Web Hosting (e.g. Railway) |
 |---|---|---|---|---|
-| **Room Analyzer (Mic FFT, Relative Readings, Sessions, Report)** | Full (WASAPI capture) | Full (Oboe / AAudio with runtime `RECORD_AUDIO`) | Supported where `getUserMedia` + Web Audio API available | Serves static web UI only; no access to user audio devices |
-| **Mic / Line Live Balancing + Monitoring** | Full (`IAudioClient3` shared low-latency) | Supported (Oboe low-latency; headphones advised to avoid feedback) | Supported via `AudioWorklet` where browser allows low-latency playback | N/A |
-| **Local WAV Recording (Raw / Processed / Paired)** | Full (bounded queue -> local folder + sidecar JSON) | Full (app/user-selected storage + sidecar JSON) | Downloadable WAV blob (memory/OPFS bounded) | N/A |
-| **Selected-Output Loopback Recording (Capture Only)** | Full (`AUDCLNT_STREAMFLAGS_LOOPBACK`) | Conditional (`AudioPlaybackCapture` API 29+ requires user MediaProjection consent; source apps can block capture via `ALLOW_CAPTURE_BY_NONE`) | Conditional (`getDisplayMedia` requires user tab/screen selection and may deliver no audio track) | N/A |
-| **Whole-Computer System-Wide Live Processing** | **Gated Phase 5** via Virtual Endpoint + WASAPI Bridge (requires explicit setup, bypass, restore) | **Not Supported** (OS architecture prohibits arbitrary system-wide playback interception/re-injection) | **Not Supported** (Browser sandbox cannot intercept or process OS-wide audio) | **Not Supported** |
+| Room Analyzer (Mic FFT, Relative dBFS, Sessions, Report) | Full (WASAPI capture) | Full (Oboe / AAudio + `RECORD_AUDIO`) | Where `getUserMedia` + Web Audio permitted | Static UI only; zero local audio access |
+| Mic / Line Live Balancing + Monitoring | Full (`IAudioClient3` shared) | Supported (Oboe; headphones advised) | `AudioWorklet` where browser permits | N/A |
+| Local WAV Recording (Raw / Processed / Paired) | Full (bounded SPSC queue + worker + `.meta.json`) | Full (local storage + `.meta.json`) | Downloadable WAV blob | N/A |
+| Selected-Output Loopback Recording (Capture Only) | Full (`AUDCLNT_STREAMFLAGS_LOOPBACK`) | Conditional (`AudioPlaybackCapture` API 29+, user consent, source apps may block) | Conditional (`getDisplayMedia`, user-selected, may lack audio track) | N/A |
+| Whole-Computer Live Processing | **PROVISIONAL / GATED Phase 5** (Virtual Endpoint + WASAPI Bridge) | Not Supported | Not Supported | Not Supported |
+
+### 7.2 Versioned Data Model Summary (`source-reviewed` schema v1)
+
+- **Room Analyzer (`SystemProfile`, `AnalyzerSession`, `PositionSample`):** Strictly separate from sound-effect profiles; all spectrum readings tagged `calibrationStatus: "uncalibrated_relative_dbfs"` (never SPL or LUFS).
+- **Sound Balancing (`SoundProfile` v1):**
+  - Fixed 10 EQ bands: `[31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]` Hz.
+  - Factory profiles (`isFactory: true`, read-only): `Balanced`, `Speech / Podcast`, `Music / Natural`, `Movie / Dialogue`, `Gaming / Clarity`, `Night / Low Volume`.
+  - Standardized fields: `headroomTrimDb` (`[-24, +12]`), `outputTrimDb` (`[-24, 0]`), `leveler.maxBoostDb` (`[0, 12]`), `leveler.maxCutDb` (`[0, 24]`), `leveler.noiseGateFloorDbfs` (`[-80, -30]`, default `-50`), `limiter.ceilingDbfs` (`[-6.0, -0.1]`).
+- **Recording (`Recording` v1 sidecar `.meta.json`):** Stores route mode, devices, track selection (`raw`/`processed`/`paired`), WAV PCM format, full `SoundProfile` v1 snapshot, dropped frames / queue overflows, clipping flags, and interruption reason.
 
 ---
 
-## 5. Core Data Model (Versioned Local Persistence)
+## 8. Runtime WASAPI Period Discovery & Latency Goals (`pending Windows verification`)
 
-Room/equipment information (`SystemProfile`, `AnalyzerSession`) is strictly separated from sound-effect presets (`SoundProfile`) and recording records (`Recording`). All persisted records carry an integer `schemaVersion` for deterministic forward migrations.
+Windows WASAPI shared-mode periodicities are hardware- and driver-dependent (`source-reviewed` via Microsoft Learn `low-latency-audio`). Accordingly:
 
-### 5.1 Room Analyzer Domain (`SystemProfile` & `AnalyzerSession`)
+1. **Runtime Query Required:** `prototypes/phase0/windows_wasapi_route/src/wasapi_route_prototype.cpp` queries `IAudioClient3::GetSharedModeEnginePeriod()` at runtime for every endpoint (`min`, `fundamental`, `default`, `max` frames and ms) in both `--list` and `--mode bridge`, initializing `InitializeSharedAudioStream` with the driver's reported minimum period and falling back to `IAudioClient::Initialize` at the driver's default period when unavailable.
+2. **Latency Figures Are Design Goals Only (NOT Verified Measurements):**
 
-```json
-{
-  "schemaVersion": 1,
-  "systemProfile": {
-    "id": "uuid-v4",
-    "name": "Living Room Monitors",
-    "speakers": "2x Nearfield Studio Monitors",
-    "microphone": "USB Condenser Mic (uncalibrated — relative readings only)",
-    "roomNotes": "4.2m x 3.5m treated desk corner",
-    "updatedAtUtc": "2026-11-27T12:00:00Z"
-  },
-  "analyzerSession": {
-    "id": "uuid-v4",
-    "systemProfileId": "uuid-v4",
-    "inputDeviceId": "wasapi-endpoint-id",
-    "inputDeviceName": "USB Microphone",
-    "sampleRateHz": 48000,
-    "fftSize": 4096,
-    "windowFunction": "hann",
-    "calibrationStatus": "uncalibrated_relative_dbfs",
-    "createdAtUtc": "2026-11-27T12:05:00Z",
-    "samples": [
-      {
-        "id": "uuid-v4",
-        "positionLabel": "Listening Seat Center",
-        "capturedAtUtc": "2026-11-27T12:05:30Z",
-        "lowBandRelDb": -24.1,
-        "midBandRelDb": -21.8,
-        "highBandRelDb": -26.4,
-        "spectrumBinsDbfs": [],
-        "notes": "Relative reading; consistent mic orientation"
-      }
-    ]
-  }
-}
-```
-
-### 5.2 Live Balancing Domain (`SoundProfile` v1)
-
-Fixed 10-band center frequencies (Hz): **`[31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]`**.
-Factory profiles (`Balanced`, `Speech / Podcast`, `Music / Natural`, `Movie / Dialogue`, `Gaming / Clarity`, `Night / Low Volume`) are marked `isFactory: true` (read-only); users duplicate or save current controls to create editable custom profiles (`isFactory: false`).
-
-```json
-{
-  "schemaVersion": 1,
-  "id": "factory-balanced",
-  "name": "Balanced",
-  "description": "Gentle tonal neutrality and conservative level smoothing.",
-  "isFactory": true,
-  "eq": {
-    "enabled": true,
-    "bandsHz": [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000],
-    "gainsDb": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-  },
-  "headroomTrimDb": -1.0,
-  "outputTrimDb": 0.0,
-  "leveler": {
-    "enabled": true,
-    "presetMode": "balanced",
-    "strength": 0.45,
-    "maxBoostDb": 6.0,
-    "maxCutDb": -12.0,
-    "noiseGateFloorDbfs": -55.0,
-    "attackMs": 80.0,
-    "releaseMs": 400.0
-  },
-  "compressor": {
-    "enabled": true,
-    "thresholdDbfs": -18.0,
-    "ratio": 2.0,
-    "kneeDb": 6.0,
-    "attackMs": 15.0,
-    "releaseMs": 150.0,
-    "stereoLinked": true
-  },
-  "limiter": {
-    "enabled": true,
-    "ceilingDbfs": -1.0,
-    "releaseMs": 60.0,
-    "stereoLinked": true
-  },
-  "noiseReduction": null
-}
-```
-
-### 5.3 Recording Metadata Sidecar (`Recording` v1)
-
-Saved alongside every `.wav` file (`<recording_name>.meta.json`) inside the user-visible recording folder, separate from app settings storage:
-
-```json
-{
-  "schemaVersion": 1,
-  "id": "uuid-v4",
-  "startedAtUtc": "2026-11-27T12:15:00Z",
-  "endedAtUtc": "2026-11-27T12:20:00Z",
-  "durationSeconds": 300.0,
-  "platform": "windows",
-  "routeMode": "mic_monitor | loopback_capture | virtual_endpoint_bridge",
-  "sourceDeviceName": "USB Microphone",
-  "outputDeviceName": "Headphones (USB Audio)",
-  "trackSelection": "raw | processed | paired",
-  "files": {
-    "rawWav": "2026-11-27_12-15-00_mic_raw.wav",
-    "processedWav": "2026-11-27_12-15-00_mic_processed.wav"
-  },
-  "format": {
-    "container": "wav_pcm",
-    "sampleRateHz": 48000,
-    "channels": 2,
-    "bitDepth": 24
-  },
-  "soundProfileSnapshot": { "...exact SoundProfile v1 object active at start..." },
-  "health": {
-    "droppedFrames": 0,
-    "queueOverflows": 0,
-    "inputClipped": false,
-    "outputClipped": false,
-    "interruptedReason": null
-  }
-}
-```
-
----
-
-## 6. Library, Driver & License Audit
-
-| Component | Role | License | Notes & Constraints |
+| Route / Stage | Design Goal (Low-Latency Driver) | Design Goal (10 ms Shared Driver) | Status |
 |---|---|---|---|
-| **Windows Core Audio / WASAPI (`IAudioClient3`, `IMMDeviceEnumerator`, MMCSS)** | Windows capture, render, loopback | Windows OS / SDK | Zero third-party runtime dependencies; direct access to `IAudioClient3` low-latency shared mode and exact `AUDCLNT_E_DEVICE_INVALIDATED` device-loss handling. |
-| **miniaudio** (`miniaudio.h` v0.11.x) | Optional cross-platform helper / test harness | **MIT-0 or Public Domain** (dual) | Single-file C library supporting WASAPI (including loopback), AAudio, ALSA/PulseAudio; permissive for commercial/OSS use. Note: direct WASAPI gives finer control over `IAudioClient3` shared periods and MMCSS on Windows. |
-| **PortAudio** | Alternative evaluated | **MIT** | Mature, permissive, but lacks native `IAudioClient3` low-latency shared-period negotiation without custom patches. Not selected over direct WASAPI. |
-| **Google Oboe** (Phase 6 Android) | Android low-latency C++ audio I/O | **Apache-2.0** | Official Google C++ library over AAudio (API 27+) / OpenSL ES fallback with `LatencyTuner`. Selected for Phase 6 Android native adapter. |
-| **Flutter SDK & `dart:ffi`** | UI & application shell | **BSD-3-Clause** | Provides `NativeCallable.listener` (Dart 3.1+) for safe cross-thread async meter notifications. |
-| **VB-CABLE** (Candidate Phase 5 Virtual Endpoint) | User-installed Microsoft-signed virtual audio cable | **Donationware** (VB-Audio) | Per VB-Audio licensing: AS-IS bundling/guided use is permitted only when end users clearly see VB-CABLE as VB-Audio and can donate/license; commercial/organizational bulk deployments require volume licenses. Do **not** silently bundle or rebrand. |
-| **Microsoft SysVAD Sample** (Future Option A reference) | Reference WDM/PortCls virtual audio driver | **MS-PL** | Sample only — writes audio to `C:\STREAM_HOST_*.wav` by default and fails stock HLK tests. Productionizing requires removing file logging, implementing real loopback/buffer routing, EV code signing cert, Partner Center Hardware account, and Microsoft attestation/WHQL signing. |
+| Capture WASAPI period (queried at runtime) | ~2.67–3.0 ms (driver-dependent) | ~10.0 ms | **`pending Windows verification`** |
+| Drift-absorbing SPSC ring margin | ~2.67–5.0 ms | ~5.0–10.0 ms | **`pending Windows verification`** |
+| DSP Core (`se_engine_process_block`) | < 0.25 ms (< 10% of 2.67 ms quantum) | < 0.50 ms | Linux-only measured (`p50 = 7.43 µs`); Windows **`pending Windows verification`** |
+| Render WASAPI period (queried at runtime) | ~2.67–3.0 ms (driver-dependent) | ~10.0 ms | **`pending Windows verification`** |
+| **End-to-End Physical Round-Trip Goal** | **<= 15 ms (goal)** | **<= 35 ms (goal)** | **`pending Windows verification`** (must be measured via physical/electrical impulse loopback on Windows 10/11) |
 
 ---
 
-## 7. Latency Budget & Targets
+## 9. Separated Performance Evidence: Linux Measurements vs. Windows Status
 
-Windows 10/11 shared-mode WASAPI defaults to a **10 ms** engine period (`IAudioClient::Initialize`), while `IAudioClient3::InitializeSharedAudioStream` unlocks hardware-supported periods as low as **2.67–3.0 ms** (128 frames @ 48 kHz) on modern drivers (many USB class drivers remain at 10 ms).
+### 9.1 Actually Measured on Linux (`verified` — Linux Sandbox Only)
 
-| Stage | Target (Low-Latency `IAudioClient3` @ 48 kHz) | Fallback (Standard Shared Mode @ 48 kHz) | Measured in Phase 0 |
+- **Source files:** `prototypes/phase0/engine_boundary/include/se_engine.h`, `src/se_engine.cpp`, `tests/test_engine_boundary.cpp`
+- **Environment:** `Linux e2b.local 6.1.189+ #1 SMP PREEMPT_DYNAMIC x86_64 GNU/Linux`, `g++ (Debian 14.2.0-19) 14.2.0`, `2 vCPU Intel(R) Xeon(R) Processor @ 2.60GHz` (unprivileged virtualized container; no RT kernel or MMCSS priority).
+- **Reproducible commands:**
+  ```bash
+  cd prototypes/phase0/engine_boundary
+  make clean && make test
+  make tsan
+  make asan
+  make bench
+  ```
+- **Method 1 — Pure DSP Block Microbenchmark:** `1,000` warmup blocks + `100,000` consecutive active (non-bypassed) stereo blocks of `128` frames @ `48,000 Hz` (`266.67 seconds` of simulated stereo audio; quantum = `2,666.7 µs`). Measured wall-clock per call with `std::chrono::steady_clock`:
+  - `min = 7.283 µs` | **`p50 = 7.429 µs`** | **`p95 = 19.115 µs`** | **`p99 = 40.931 µs`** | `max = 576.822 µs` *(note: max reflects container OS preemption tail on a non-RT Linux VM; Phase 0 DSP does not yet include the Phase 2 10-band biquad EQ or compressor).*
+- **Method 2 — Simulated-RT Paced Run:** `5.0 seconds` wall-clock on a dedicated worker thread paced at `128` frames / `48,000 Hz` (`2,666.7 µs` per wakeup):
+  - `frames_processed = 240,128` | `cb_last = 7.546 µs` | `cb_max = 41.502 µs` | `sim_xruns = 0`.
+  - **Explicit Xrun Definition (Linux simulation only):** `steady_clock::now() > next_wakeup + block_period` (worker thread fell behind its scheduled quantum by `> 2.667 ms`). This does **not** measure Windows WASAPI hardware ring underruns/overruns.
+- **Sanitizer Evidence:** `make tsan` (`-fsanitize=thread`) and `make asan` (`-fsanitize=address,undefined`) both exited `0` with zero reported races, leaks, or undefined behavior.
+
+### 9.2 Windows 10/11 Runtime Results (`pending Windows verification` / `blocked`)
+
+- **Windows WASAPI compile (`CMake` / MSVC):** `blocked` in Linux sandbox (`pending Windows verification`).
+- **Windows `IAudioClient3` runtime period discovery & bridge latency:** `pending Windows verification`.
+- **Windows WASAPI hardware xruns (ring overflow/underflow under MMCSS `"Pro Audio"`):** `pending Windows verification`.
+- **Windows virtual-endpoint end-to-end route (including crash recovery, reboot, device change, bypass, restore):** `pending Windows verification`.
+
+---
+
+## 10. Library & Driver License Audit (`source-reviewed`)
+
+| Component | Role | License | Status / Notes |
 |---|---|---|---|
-| Capture WASAPI period | 2.67 ms (128 frames) | 10.0 ms (480 frames) | Not run (Linux sandbox) |
-| Lock-free SPSC drift margin | 2.67 ms (1 period pre-fill) | 5.0–10.0 ms | Implemented in prototype |
-| DSP Core (`se_engine_process_block`) | < 0.25 ms (< 10% of quantum) | < 0.50 ms | **0.0006 ms typical / 0.022 ms max** (Linux x64, 128 frames) |
-| Render WASAPI period | 2.67 ms (128 frames) | 10.0 ms (480 frames) | Not run (Linux sandbox) |
-| **Total End-to-End Target** | **~8–12 ms** | **~25–35 ms** | **Must be measured on Windows 10/11 hardware before Phase 5 sign-off** |
+| Windows Core Audio / WASAPI (`IAudioClient3`, `IMMDeviceEnumerator`, MMCSS) | Windows capture, render, loopback | Windows OS / SDK | `source-reviewed`; zero external runtime dependency |
+| `miniaudio` (`miniaudio.h` v0.11.x) | Optional cross-platform helper | MIT-0 or Public Domain | `source-reviewed` |
+| `PortAudio` | Evaluated alternative (not chosen for Windows primary) | MIT | `source-reviewed` |
+| Google `Oboe` | Phase 6 Android low-latency C++ I/O | Apache-2.0 | `source-reviewed` |
+| Flutter SDK & `dart:ffi` | UI shell & FFI bridge | BSD-3-Clause | `source-reviewed` |
+| VB-CABLE | Provisional Phase 5 virtual endpoint candidate | Donationware / Commercial Volume License (VB-Audio) | `source-reviewed`; **provisional** — requires explicit licensing compliance & Windows verification before shipping |
+| Microsoft SysVAD (`1fd430c78971c31b624b0773bbea825d8b480d55`) | Future Option A reference driver | MS-PL | `source-reviewed`; requires stripping `savedata.cpp` logging, implementing real audio routing/mixing, EV cert, and WHCP/HLK certification |
 
 ---
 
-## 8. Risk Register
+## 11. Primary References (`source-reviewed`)
 
-| ID | Risk | Severity | Likelihood | Mitigation |
-|---|---|---|---|---|
-| **R1** | No Windows 10/11 host or Flutter/Visual Studio toolchain in current build sandbox blocks live WASAPI verification. | High | Realized | Clearly reported as Phase 0 blocker; portable C++17 engine + FFI contract verified on Linux; runnable Windows WASAPI prototype (`wasapi_route_prototype.cpp`) provided with exact Windows build/test steps. |
-| **R2** | Clock drift between independent capture (mic or virtual cable) and physical render devices causes gradual buffer underrun/overrun. | High | High | Phase 0 prototype uses lock-free SPSC ring; Phase 2/5 must add fractional sample-rate/drift compensation (e.g. tiny dynamic resampling ratio tracking ring fill level) for multi-hour stability. |
-| **R3** | Virtual audio driver signing/licensing prevents single-click bundled system-wide install. | High | High | Decouple Phase 5 behind `VirtualEndpointProvider`; support user-guided Microsoft-signed virtual cable first; if blocked for distribution, ship honest Phases 1–4 release without claiming system-wide processing. |
-| **R4** | Users accidentally route physical speaker loopback back into the same physical speaker, causing feedback/echo. | High | Medium | Structurally separate Loopback Capture (zero render stream) from Bridge/Monitoring; detect matching endpoint hardware/friendly IDs and warn when monitoring mic to speakers instead of headphones. |
-| **R5** | Aggressive automatic leveling boosts room noise during silence or flattens musical transients. | Medium | High | Enforce noise-floor gate (-55 dBFS), conservative default strength, hard `maxBoostDb` cap (+6 dB default), stereo-linked gain, and loudness-matched dry/processed A/B comparison. |
-| **R6** | Uncalibrated phone/USB mic readings misinterpreted as calibrated SPL or proof of acoustic feedback. | Medium | High | Explicitly label all Room Analyzer values as relative dBFS (`uncalibrated_relative_dbfs`), never SPL or LUFS, and avoid claiming a tonal peak confirms feedback. |
-
----
-
-## 9. Primary References Verified
-
+- Microsoft Learn — [Register for the Microsoft Windows Hardware Developer Program](https://learn.microsoft.com/en-us/windows-hardware/drivers/dashboard/hardware-program-register)
+- Microsoft Learn — [Driver code signing requirements](https://learn.microsoft.com/en-us/windows-hardware/drivers/dashboard/code-signing-reqs) (updated 2026-04-14)
+- Microsoft Learn — [Driver signing options and best practices (WHCP, Attestation, Preproduction)](https://learn.microsoft.com/en-us/windows-hardware/drivers/dashboard/driver-signing-offerings)
+- Microsoft Learn — [Attestation sign Windows drivers](https://learn.microsoft.com/en-us/windows-hardware/drivers/dashboard/code-signing-attestation)
+- Microsoft Learn — [Low Latency Audio (`IAudioClient3`)](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/low-latency-audio)
 - Microsoft Learn — [Windows 11 APIs for Audio Processing Objects (CAPX & HLK)](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/windows-11-apis-for-audio-processing-objects)
-- Microsoft Learn — [Low Latency Audio on Windows (`IAudioClient3`)](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/low-latency-audio)
-- Microsoft Learn — [WASAPI Loopback Recording](https://learn.microsoft.com/en-us/windows/win32/coreaudio/loopback-recording)
-- Microsoft Q&A — [Windows Hardware Developer Program, EV Signing & Virtual Audio Driver Submission](https://learn.microsoft.com/en-us/answers/questions/5688020/how-to-submit-a-virtual-audio-driver-to-microsoft)
-- Microsoft Q&A — [Third-Party User-Mode APO Signing & Secure Boot Constraints](https://learn.microsoft.com/en-us/answers/questions/6055984/can-a-third-party-signed-user-mode-audio-processin)
-- VB-Audio — [VB-CABLE Official Licensing & Distribution Terms](https://vb-audio.com/Services/licensing.htm)
-- miniaudio — [miniaudio.h (MIT-0 / Public Domain)](https://raw.githubusercontent.com/mackron/miniaudio/master/miniaudio.h)
-- Google Oboe — [Oboe Android C++ Audio Library (Apache-2.0)](https://google.github.io/oboe/_oboe_8h_source.html)
-- Dart / Flutter — [`NativeCallable.listener` async FFI callbacks](https://github.com/flutter/flutter/issues/63255)
+- Microsoft `Windows-driver-samples` (pinned commit `1fd430c78971c31b624b0773bbea825d8b480d55`) — [`audio/sysvad/README.md`](https://raw.githubusercontent.com/microsoft/Windows-driver-samples/1fd430c78971c31b624b0773bbea825d8b480d55/audio/sysvad/README.md) & [`audio/sysvad/savedata.cpp`](https://raw.githubusercontent.com/microsoft/Windows-driver-samples/1fd430c78971c31b624b0773bbea825d8b480d55/audio/sysvad/savedata.cpp)
+- VB-Audio — [Official Licensing & Distribution Terms](https://vb-audio.com/Services/licensing.htm)
+- `miniaudio` — [`miniaudio.h` (MIT-0 / Public Domain)](https://raw.githubusercontent.com/mackron/miniaudio/master/miniaudio.h)
+- Google `Oboe` — [`Oboe.h` (Apache-2.0)](https://google.github.io/oboe/_oboe_8h_source.html)

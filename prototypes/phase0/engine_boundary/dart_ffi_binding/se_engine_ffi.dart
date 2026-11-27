@@ -1,6 +1,5 @@
 // Phase 0 reference Dart FFI binding matching prototypes/phase0/engine_boundary/include/se_engine.h
-// NOTE: Static reference for Phase 1/2 Flutter integration — NOT executed in Phase 0
-// because Flutter/Dart SDK is not installed in the current Linux verification sandbox.
+// STATUS: source-reviewed / blocked (NOT executed in Phase 0 — Flutter/Dart SDK not installed in Linux sandbox).
 
 import 'dart:ffi';
 
@@ -19,6 +18,12 @@ final class SeControlParams extends Struct {
 
   @Float()
   external double maxBoostDb;
+
+  @Float()
+  external double maxCutDb;
+
+  @Float()
+  external double noiseGateFloorDbfs;
 
   @Float()
   external double limiterCeilingDb;
@@ -68,7 +73,13 @@ final class SeMeterSnapshot extends Struct {
   external int bypassed;
 
   @Uint32()
+  external int gateActive;
+
+  @Uint32()
   external int xrunCount;
+
+  @Uint32()
+  external int reservedPad;
 
   @Double()
   external double callbackLastUs;
@@ -85,12 +96,12 @@ typedef SeMeterCallbackNative = Void Function(
   Pointer<Void> userData,
 );
 
-/// Demonstrates how Flutter subscribes to telemetry via Dart 3.1+
-/// `NativeCallable.listener` WITHOUT touching the real-time audio callback thread.
+/// Subscribes to telemetry via Dart 3.1+ `NativeCallable.listener` WITHOUT
+/// touching the real-time audio callback thread.
 ///
 /// The C++ engine emits `SeMeterCallbackNative` ONLY from its dedicated 30 Hz
-/// non-real-time telemetry thread, while the real-time audio callback communicates
-/// strictly through a wait-free seqlock.
+/// non-real-time telemetry thread; the RT audio callback communicates strictly
+/// through a formally race-free, bounded O(1) wait-free TripleBuffer.
 class SeEngineFfiContract {
   static NativeCallable<SeMeterCallbackNative> createMeterListener(
     void Function(Pointer<SeMeterSnapshot> snapshot, Pointer<Void> userData) handler,

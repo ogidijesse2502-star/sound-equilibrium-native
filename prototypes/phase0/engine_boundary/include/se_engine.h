@@ -39,21 +39,29 @@ typedef enum SeRouteMode {
 } SeRouteMode;
 
 /*
- * Control parameters transferred atomically from UI/Application thread to
- * Real-Time audio callback via lock-free sequence lock (no mutex in RT).
+ * Control parameters transferred from UI/Application thread to Real-Time audio
+ * callback via a formally C++17 race-free, bounded O(1) wait-free TripleBuffer.
+ *
+ * Sign conventions:
+ * - max_boost_db >= 0.0 (maximum upward dynamic gain magnitude in dB)
+ * - max_cut_db   >= 0.0 (maximum downward dynamic attenuation magnitude in dB)
+ * - output_trim_db <= 0.0 (post-limiter attenuation only; no post-limiter gain
+ *   stage may push peaks above limiter_ceiling_db)
  */
 typedef struct SeControlParams {
-  uint32_t bypass;                       /* 0 = active processing, 1 = unity bypass */
-  float input_trim_db;                   /* Headroom / input trim [-24, +12] dB */
-  float output_trim_db;                  /* Output trim [-24, +12] dB */
-  float balance_strength;                /* Dynamic balancing strength [0.0, 1.0] */
-  float max_boost_db;                    /* Hard cap on automatic upward gain [0, +12] dB */
-  float limiter_ceiling_db;              /* Final safety ceiling [-6.0, -0.1] dBFS */
+  uint32_t bypass;                          /* 0 = active processing, 1 = unity bypass */
+  float input_trim_db;                      /* Pre-EQ headroom / input trim [-24.0, +12.0] dB */
+  float output_trim_db;                     /* Post-limiter attenuation trim [-24.0, 0.0] dB */
+  float balance_strength;                   /* Dynamic balancing strength [0.0, 1.0] */
+  float max_boost_db;                       /* Non-negative upward gain cap [0.0, +12.0] dB */
+  float max_cut_db;                         /* Non-negative downward cut cap [0.0, +24.0] dB */
+  float noise_gate_floor_dbfs;              /* Configurable silence gate [-80.0, -30.0] dBFS */
+  float limiter_ceiling_db;                 /* Final safety ceiling [-6.0, -0.1] dBFS */
   float eq_band_gains_db[SE_EQ_BAND_COUNT]; /* 31,62,125,250,500,1k,2k,4k,8k,16k Hz */
 } SeControlParams;
 
 /*
- * Telemetry snapshot published lock-free from the real-time callback.
+ * Telemetry snapshot published wait-free from the real-time callback via TripleBuffer.
  * Values are relative digital levels in dBFS (never labeled SPL or LUFS).
  */
 typedef struct SeMeterSnapshot {
@@ -70,7 +78,9 @@ typedef struct SeMeterSnapshot {
   uint32_t input_clipped;
   uint32_t output_clipped;
   uint32_t bypassed;
+  uint32_t gate_active;                     /* 1 when silence/noise gate is holding/decaying */
   uint32_t xrun_count;
+  uint32_t reserved_pad;
   double callback_last_us;
   double callback_max_us;
   double reported_latency_ms;
@@ -103,7 +113,8 @@ SE_API int32_t se_engine_set_meter_callback(SeEngine* engine,
 /*
  * Real-time audio processing entry point (called from WASAPI / Oboe / miniaudio
  * audio thread or Phase 0 simulated RT thread).
- * Strict RT contract: no heap allocations, no mutex locks, no disk I/O, no UI calls.
+ * Strict RT contract: no heap allocations, no mutex locks, no spin loops,
+ * no disk I/O, no UI/Dart VM calls.
  */
 SE_API void se_engine_process_block(SeEngine* engine,
                                     const float* interleaved_in,
@@ -112,13 +123,13 @@ SE_API void se_engine_process_block(SeEngine* engine,
 
 /*
  * Phase 0 isolated real-time simulation helpers:
- * Generates a deterministic stereo test signal (440 Hz tone + periodic transient
- * + silence window) on a dedicated worker thread at real block cadence and drives
- * se_engine_process_block + the telemetry thread.
+ * Generates a deterministic stereo test signal on a dedicated worker thread at
+ * real block cadence and drives se_engine_process_block + the telemetry thread.
  */
 SE_API int32_t se_engine_start_simulated_rt(SeEngine* engine);
 SE_API int32_t se_engine_stop_simulated_rt(SeEngine* engine);
 SE_API void se_engine_set_reported_latency_ms(SeEngine* engine, double latency_ms);
+SE_API void se_engine_report_xrun(SeEngine* engine);
 
 #ifdef __cplusplus
 }

@@ -17,6 +17,8 @@ class SeControlParams(ctypes.Structure):
         ("output_trim_db", ctypes.c_float),
         ("balance_strength", ctypes.c_float),
         ("max_boost_db", ctypes.c_float),
+        ("max_cut_db", ctypes.c_float),
+        ("noise_gate_floor_dbfs", ctypes.c_float),
         ("limiter_ceiling_db", ctypes.c_float),
         ("eq_band_gains_db", ctypes.c_float * 10),
     ]
@@ -37,7 +39,9 @@ class SeMeterSnapshot(ctypes.Structure):
         ("input_clipped", ctypes.c_uint32),
         ("output_clipped", ctypes.c_uint32),
         ("bypassed", ctypes.c_uint32),
+        ("gate_active", ctypes.c_uint32),
         ("xrun_count", ctypes.c_uint32),
+        ("reserved_pad", ctypes.c_uint32),
         ("callback_last_us", ctypes.c_double),
         ("callback_max_us", ctypes.c_double),
         ("reported_latency_ms", ctypes.c_double),
@@ -65,6 +69,11 @@ def main() -> int:
         ctypes.POINTER(SeControlParams),
     ]
     lib.se_engine_set_params.restype = ctypes.c_int32
+    lib.se_engine_get_params.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(SeControlParams),
+    ]
+    lib.se_engine_get_params.restype = ctypes.c_int32
     lib.se_engine_read_meters.argtypes = [
         ctypes.c_void_p,
         ctypes.POINTER(SeMeterSnapshot),
@@ -105,7 +114,12 @@ def main() -> int:
     params = SeControlParams()
     lib.se_engine_default_params(ctypes.byref(params))
     params.bypass = 1
+    params.output_trim_db = 5.0  # Must clamp to 0.0 dB
     assert lib.se_engine_set_params(engine, ctypes.byref(params)) == 0
+
+    check = SeControlParams()
+    assert lib.se_engine_get_params(engine, ctypes.byref(check)) == 0
+    assert check.output_trim_db == 0.0, f"Expected clamped 0.0, got {check.output_trim_db}"
 
     time.sleep(0.15)
 

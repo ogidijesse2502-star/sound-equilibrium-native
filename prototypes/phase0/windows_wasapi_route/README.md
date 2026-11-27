@@ -1,13 +1,14 @@
 # Phase 0 Windows 10/11 WASAPI Route Prototype
 
-> **Verification Status:** `NOT RUN / BLOCKED in Linux sandbox` — requires a Windows 10/11 host with Visual Studio (Desktop development with C++ workload) and active audio endpoints to compile and execute.
+> **Verification Status:** `pending Windows verification` / `blocked` in current Linux sandbox — requires a Windows 10/11 host with Visual Studio (Desktop development with C++ workload) and active audio endpoints to compile and execute.
 
 ## Purpose
 
-Proves the Windows 10/11 native audio signal path before building product UI:
+Proves the Windows 10/11 native audio signal path before authorizing Phase 5 (whole-computer live processing):
 
-1. **Bridge Mode (`--mode bridge`)**: Captures from a selected capture endpoint (microphone, line-in, or the capture side of a Microsoft-signed Virtual Audio Endpoint such as VB-CABLE `CABLE Output`), passes audio through the shared C++17 `se_engine_process_block()` DSP callback, and renders to a selected physical output via `IAudioClient3` low-latency shared mode (falling back to standard 10 ms shared mode if the hardware driver does not expose low-latency periods).
-2. **Loopback Mode (`--mode loopback`)**: Captures from a selected render endpoint using `AUDCLNT_STREAMFLAGS_LOOPBACK` for metering/recording **only** (structurally opens zero render streams so echo/doubling cannot occur).
+1. **Runtime Period Discovery (`--list`)**: Enumerates active Capture & Render endpoints and queries `IAudioClient3::GetSharedModeEnginePeriod` (`min`, `fundamental`, `default`, `max` frames and ms) plus legacy `IAudioClient::GetDevicePeriod` at runtime.
+2. **Bridge Mode (`--mode bridge`)**: Captures from a selected capture endpoint (microphone, line-in, or the capture side of a provisional virtual audio cable such as user-installed VB-CABLE `CABLE Output`), passes audio through the shared C++17 `se_engine_process_block()` DSP callback, and renders to a selected physical output using runtime-queried `IAudioClient3` shared periods (falling back to standard shared mode if unsupported).
+3. **Loopback Mode (`--mode loopback`)**: Captures from a selected render endpoint using `AUDCLNT_STREAMFLAGS_LOOPBACK` for metering/recording **only** (structurally opens zero render streams so echo/doubling cannot occur).
 
 This prototype **never changes Windows default audio devices**.
 
@@ -19,28 +20,33 @@ cmake -B build -G "Visual Studio 17 2022" -A x64
 cmake --build build --config Release
 ```
 
-## Manual Verification Steps (Phase 0 Exit Gate)
+## Required Windows 10/11 Verification Checklist (Phase 5 Gate)
 
-1. **Enumerate endpoints:**
+Do **not** mark the provisional virtual-endpoint route verified or release-ready until **all** of the following checks are executed on Windows 10/11 hardware and logged:
+
+1. **Runtime WASAPI Period Query (`--list`):**
    ```powershell
    .\build\Release\wasapi_route_prototype.exe --list
    ```
-2. **Test 1 — Mic/Line-in → DSP → Physical Output (use headphones to avoid acoustic feedback):**
+   Record exact `min`, `fundamental`, `default`, and `max` shared-mode periods reported by both the virtual cable endpoint and physical speakers/headphones.
+2. **Mic/Line-In Bridge (`--mode bridge` with headphones):**
    ```powershell
-   .\build\Release\wasapi_route_prototype.exe --mode bridge --in-index <MIC_IDX> --out-index <HEADPHONES_IDX> --duration 15
+   .\build\Release\wasapi_route_prototype.exe --mode bridge --in-index <MIC_IDX> --out-index <HEADPHONES_IDX> --duration 30
    ```
-   Confirm voice is heard once, meters move, dynamic gain and limiter respond, and latency is printed.
-3. **Test 2 — Whole-Computer Virtual Endpoint Route (with user-installed Microsoft-signed Virtual Audio Cable, e.g. VB-CABLE):**
-   - Temporarily set a single desktop media app (or Windows Output Device) to `CABLE Input (VB-Audio Virtual Cable)`.
-   - Run:
+   Record xrun count, callback timing, API latency estimate, and audible confirmation.
+3. **Provisional Virtual-Endpoint Whole-Computer Route (e.g., user-installed VB-CABLE):**
+   - Confirm licensing & clean install/uninstall behavior on Windows 10/11 with Secure Boot + HVCI enabled.
+   - Route a desktop media player (or Windows default output explicitly) to `CABLE Input`, then run:
      ```powershell
-     .\build\Release\wasapi_route_prototype.exe --mode bridge --in-index <CABLE_OUTPUT_IDX> --out-index <PHYSICAL_SPEAKER_IDX> --duration 30
+     .\build\Release\wasapi_route_prototype.exe --mode bridge --in-index <CABLE_OUTPUT_IDX> --out-index <PHYSICAL_SPEAKER_IDX> --duration 60
      ```
-   - Confirm desktop audio is processed and heard **once** on physical speakers/headphones.
-   - Re-run with `--bypass` to verify clean unity passthrough.
-   - Unplug/disable the physical USB/headset endpoint mid-run to confirm clean `[RECOVERED]` shutdown without crash.
-   - Switch Windows Output Device back to your original physical speakers to verify normal playback restoration.
-4. **Test 3 — Loopback Capture Only:**
+   - Verify processed audio is heard **once** (no doubling/echo).
+   - **Bypass test:** Re-run with `--bypass` and verify unity passthrough.
+   - **Device-change test:** Unplug/disable the physical USB/headset device mid-stream and verify clean `[RECOVERED]` stop without hang/crash; replug and restart.
+   - **App-crash / forced-kill test:** Kill `wasapi_route_prototype.exe` via Task Manager (`taskkill /F /IM wasapi_route_prototype.exe`) while desktop output is pointed at `CABLE Input`; document the silent-playback failure mode and confirm manual/helper restoration restores normal audio.
+   - **Reboot / sleep-resume test:** Reboot Windows with virtual cable installed; confirm Windows playback state on login and verify clean restore to physical speakers.
+   - **End-to-end latency measurement:** Measure actual physical/electrical impulse round-trip latency on the selected route (separate from WASAPI API estimate).
+4. **Loopback Capture Only (`--mode loopback`):**
    ```powershell
    .\build\Release\wasapi_route_prototype.exe --mode loopback --out-index <PHYSICAL_SPEAKER_IDX> --duration 15
    ```

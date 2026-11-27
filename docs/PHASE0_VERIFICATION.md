@@ -1,35 +1,47 @@
-# Phase 0 Verification & Evidence Log
+# Phase 0 Verification & Evidence Log (Amended)
 
-**Date:** 2026-11-27  
-**Environment:** `Linux e2b.local 6.1.189+ x86_64 GNU/Linux` (`g++`, `make`, `python3`, `git`)  
-**Missing Toolchains in Current Sandbox:** Windows 10/11 OS & WASAPI runtime, Visual Studio / MSVC / Windows SDK / WDK, Flutter / Dart SDK, EV Code Signing Certificate.
+**Date:** 2026-11-27 (Revision 2)  
+**Linux Execution Environment:** `Linux e2b.local 6.1.189+ #1 SMP PREEMPT_DYNAMIC x86_64 GNU/Linux` | `g++ (Debian 14.2.0-19) 14.2.0` | `2 vCPU Intel(R) Xeon(R) Processor @ 2.60GHz`  
+**Unavailable in Current Sandbox:** Windows 10/11 OS & WASAPI runtime, Visual Studio / MSVC / Windows SDK / WDK, Flutter / Dart SDK, EV Code Signing Certificate, virtual audio driver, physical audio loopback hardware.
 
 ---
 
-## Check Execution Matrix
+## 1. Linux-Verified Checks (`verified`)
 
-| Check ID | Description | Status | Evidence / Blocker |
+All commands below were executed in `/home/user/sound_equilibrium/prototypes/phase0/engine_boundary`:
+
+| Check ID | Check Description | Command | Status | Observed Evidence |
+|---|---|---|---|---|
+| **P0-01** | Fresh repo created; `/home/user/uploads/` untouched | `git status --short` | **`verified`** | Clean repo at `/home/user/sound_equilibrium`; `/home/user/uploads/` unmodified |
+| **P0-02** | Strict C++17 shared library & harness build | `make clean && make test` | **`verified`** | Compiled `libse_engine.so` and `test_engine_boundary` with `-std=c++17 -O2 -Wall -Wextra -Werror` (exit `0`, zero warnings) |
+| **P0-03** | Bit-exact unity bypass | `./test_engine_boundary` | **`verified`** | `[PASS] unity_bypass: bit-exact dry passthrough verified` |
+| **P0-04** | Stereo-linked limiting + post-gain limiter ceiling invariant (`output_trim_db` clamped `<= 0 dB`) | `./test_engine_boundary` | **`verified`** | `[PASS] stereo_link_and_post_gain_limiter_invariant: output_trim clamped <=0 dB, L/R ratio preserved, peaks <= -1.0 dBFS` |
+| **P0-05** | Non-negative `max_cut_db` sign convention | `./test_engine_boundary` | **`verified`** | `[PASS] max_cut_sign_convention: non-negative max_cut_db=6.0 applied as -5.99802 dB` |
+| **P0-06** | Dual-detector configurable silence gate (3 dB hysteresis + 250 ms hold + smooth 1500 ms decay to unity) | `./test_engine_boundary` | **`verified`** | `[PASS] silence_gate_hysteresis_and_smooth_decay: quiet=0 dB, speech=+11.5357 dB, post_silence=0.499643 dB` |
+| **P0-07** | Cross-language C-ABI FFI shared-library + off-RT async listener callback (`ctypes`) | `python3 tests/test_ffi_ctypes.py` | **`verified`** | `[PASS] FFI ctypes boundary: abi=v1, callbacks=16, final_frames=19328, cb_max_us=10.94` |
+| **P0-08** | C++17 memory-model race freedom of `TripleBuffer<T>` under concurrent stress | `make tsan` (`-fsanitize=thread`) | **`verified`** | Exit `0`, zero ThreadSanitizer warnings across 2 writer threads + polling reader + 30 Hz telemetry thread + RT worker (`callbacks=26, frames=19328`) |
+| **P0-09** | Memory safety & undefined behavior check | `make asan` (`-fsanitize=address,undefined`) | **`verified`** | Exit `0`, zero ASan/UBSan findings (`callbacks=26, frames=19200`) |
+| **P0-10** | Reproducible Linux-only DSP microbenchmark (100,000 blocks x 128 frames @ 48 kHz = 266.67 s audio) | `make bench` | **`verified`** | `min=7.283 us \| p50=7.429 us \| p95=19.115 us \| p99=40.931 us \| max=576.822 us` (quantum = `2666.7 us`) |
+| **P0-11** | Reproducible Linux-only 5.0 s simulated-RT paced run | `make bench` | **`verified`** | `frames=240128 \| cb_last=7.546 us \| cb_max=41.502 us \| sim_xruns=0` (`xrun` = `steady_clock::now() > next_wakeup + 1 block_period`) |
+
+---
+
+## 2. Source-Reviewed Checks (`source-reviewed`)
+
+| Check ID | Check Description | Status | Primary Source Inspected |
 |---|---|---|---|
-| **P0-01** | Fresh repository initialized without modifying or copying `/home/user/uploads/` | **RUN — PASSED** | `/home/user/sound_equilibrium` initialized with `git init -b main`; `/home/user/uploads/` left completely untouched (read-only reference). |
-| **P0-02** | Compile portable C++17 audio engine shared library (`libse_engine.so`) with strict warnings (`-Wall -Wextra -Werror`) | **RUN — PASSED** | `make test` in `prototypes/phase0/engine_boundary` compiled cleanly with zero warnings/errors. |
-| **P0-03** | Verify bit-exact unity bypass (`bypass = 1`) | **RUN — PASSED** | `[PASS] unity_bypass: bit-exact dry passthrough verified` |
-| **P0-04** | Verify stereo-linked gain & peak safety ceiling limiter (asymmetric 3:1 L/R transient clamped <= -1.0 dBFS with exact 3:1 ratio preserved) | **RUN — PASSED** | `[PASS] stereo_link_and_limiter_ceiling: L/R ratio preserved & peaks clamped <= -1.0 dBFS` |
-| **P0-05** | Verify noise-floor boost gate prevents runaway gain in silence (-70 dBFS input over 2 s) | **RUN — PASSED** | `[PASS] silence_noise_gate: applied_dynamic_gain_db=0 dB (no runaway boost in silence)` |
-| **P0-06** | Verify simulated real-time thread (48 kHz / 128-frame = 2,667 µs budget), live parameter updates, and off-RT async telemetry callback delivery | **RUN — PASSED** | `[PASS] simulated_rt_and_telemetry: callbacks=19, frames=24064, cb_last_us=0.595, cb_max_us=21.96, xruns=0` |
-| **P0-07** | Verify cross-language C-ABI FFI shared-library boundary + async listener callback (`ctypes` modeling `dart:ffi` `NativeCallable.listener`) | **RUN — PASSED** | `[PASS] FFI ctypes boundary: abi=v1, callbacks=16, final_frames=19328, cb_max_us=15.04` |
-| **P0-08** | Compile & run Dart `dart:ffi` `NativeCallable.listener` binding (`se_engine_ffi.dart`) inside Flutter desktop runner | **NOT RUN — BLOCKED** | Flutter/Dart SDK is not installed in this Linux sandbox. Static binding contract written in `prototypes/phase0/engine_boundary/dart_ffi_binding/se_engine_ffi.dart` matching `se_engine.h` v1 struct layout. |
-| **P0-09** | Compile Windows 10/11 WASAPI route prototype (`wasapi_route_prototype.cpp`) with MSVC / Windows SDK | **NOT RUN — BLOCKED** | Sandbox runs Linux x86_64; no Windows OS or Windows SDK headers (`audioclient.h`, `mmdeviceapi.h`, `avrt.h`). |
-| **P0-10** | Live Windows end-to-end verification: Desktop App → Virtual Playback Endpoint → WASAPI Capture → `se_engine_process_block` → Physical Speakers (including bypass, unplug recovery, and restore-previous-device) | **NOT RUN — BLOCKED** | Requires Windows 10/11 hardware host with an audio output device and user-installed signed Virtual Audio Endpoint (e.g., VB-CABLE). Exact build and test instructions documented in `prototypes/phase0/windows_wasapi_route/README.md`. |
-| **P0-11** | Live Windows WASAPI Loopback capture-only verification (`--mode loopback`) | **NOT RUN — BLOCKED** | Requires Windows 10/11 hardware host with active audio playback. |
-| **P0-12** | Architecture Decision Record, route comparison, capability matrix, signal flow, data model, license audit, latency budget, risk register, and fallback scope | **RUN — PASSED** | Completed in `docs/adr/ADR-0001-phase0-audio-architecture-and-windows-route.md`. |
+| **P0-12** | Microsoft EV cert, Hardware Program registration, Attestation vs WHCP/HLK, Preproduction signing | **`source-reviewed`** | Microsoft Learn (`hardware-program-register`, `code-signing-reqs` 2026-04-14, `driver-signing-offerings`, `code-signing-attestation`) |
+| **P0-13** | Pinned Microsoft SysVAD sample inspection | **`source-reviewed`** | `microsoft/Windows-driver-samples` commit `1fd430c78971c31b624b0773bbea825d8b480d55` (`audio/sysvad/savedata.cpp` lines 40–44 & `audio/sysvad/README.md`) |
+| **P0-14** | Candidate audio library & VB-CABLE licensing terms | **`source-reviewed`** | `miniaudio.h`, `Oboe.h`, `vb-audio.com/Services/licensing.htm` |
 
 ---
 
-## Remaining Phase 0 Exit Criteria (Requires Windows 10/11 Host)
+## 3. Windows & Flutter Checks Not Executed (`pending Windows verification` / `blocked`)
 
-Before authorizing **Phase 5 (Windows whole-computer live processing)**, run `prototypes/phase0/windows_wasapi_route` on a Windows 10/11 machine and capture:
-1. Successful MSVC Release build output (`cmake --build build --config Release`).
-2. Measured `IAudioClient3` period & round-trip latency printout from `--mode bridge`.
-3. Confirmation that desktop playback routed to a signed virtual endpoint is processed once, heard once on physical speakers, bypasses cleanly (`--bypass`), recovers cleanly on USB/headset unplug (`AUDCLNT_E_DEVICE_INVALIDATED`), and restores normal playback when switching Windows default output back to physical speakers.
-
-**Fallback Decision:** Phases 1–3 (Flutter Room Analyzer + C++ DSP Core + Profiles) and Phase 4 (Mic/Line + Loopback Recording) can proceed cleanly once the Flutter/Windows toolchain decision is confirmed, while keeping Phase 5 explicitly gated until P0-09..P0-11 pass on live Windows hardware.
+| Check ID | Check Description | Status | Blocker / Next Action |
+|---|---|---|---|
+| **P0-15** | Compile & execute `dart:ffi` `NativeCallable.listener` (`se_engine_ffi.dart`) in Flutter desktop runner | **`blocked`** | Flutter/Dart SDK not installed in Linux sandbox; verify on Windows/dev host in Phase 1/2 |
+| **P0-16** | Compile `wasapi_route_prototype.cpp` with MSVC / Windows SDK | **`pending Windows verification`** / **`blocked`** | Requires Windows 10/11 + Visual Studio C++ workload |
+| **P0-17** | Runtime `IAudioClient3::GetSharedModeEnginePeriod` discovery (`--list`) on physical & virtual endpoints | **`pending Windows verification`** | Run `wasapi_route_prototype.exe --list` on Windows 10/11 |
+| **P0-18** | Mic/line-in WASAPI bridge (`--mode bridge`) & loopback capture-only (`--mode loopback`) hardware test | **`pending Windows verification`** | Run on Windows 10/11; record hardware xruns & latency |
+| **P0-19** | Provisional virtual-endpoint (e.g. VB-CABLE) full lifecycle: licensing clearance, install/uninstall, app-crash/forced-kill recovery, device unplug/replug, reboot/sleep resume, bypass, restore-previous-device, physical impulse latency | **`pending Windows verification`** / **`blocked`** | **Phase 5 hard gate.** Do not start Phase 5 or advertise system-wide processing until every sub-item passes on Windows 10/11 hardware |
