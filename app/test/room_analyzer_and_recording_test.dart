@@ -1,17 +1,19 @@
 import 'package:flutter_test/flutter_test.dart';
-import 'package:sound_equilibrium/domain/models/audio_device.dart';
 import 'package:sound_equilibrium/domain/models/platform_capabilities.dart';
 import 'package:sound_equilibrium/domain/models/recording_models.dart';
 import 'package:sound_equilibrium/domain/models/room_analyzer_models.dart';
 import 'package:sound_equilibrium/domain/services/report_formatter.dart';
+import 'package:sound_equilibrium/infrastructure/audio/web_unavailable_audio_engine.dart';
 
 void main() {
   group('Phase 1 Room Analyzer report honesty', () {
-    test('Markdown report explicitly disclaims uncalibrated relative dBFS (not SPL)', () {
+    test('Markdown report explicitly disclaims relative uncalibrated dBFS (not SPL)', () {
       final sys = SystemProfile(
         id: 'room-1',
         name: 'Studio Desk',
         speakers: 'Nearfield Monitors',
+        microphone: 'USB Mic',
+        roomNotes: 'Treated 3x4m room',
         updatedAtUtc: DateTime.utc(2026, 11, 27),
       );
       final session = AnalyzerSession(
@@ -38,8 +40,8 @@ void main() {
         systemProfile: sys,
         session: session,
       );
-      expect(md, contains('Uncalibrated Relative dBFS'));
-      expect(md, contains('NOT calibrated SPL'));
+      expect(md, contains('relative digital dBFS'));
+      expect(md, contains('not calibrated SPL'));
       expect(md, contains('Desk Center'));
     });
   });
@@ -54,50 +56,81 @@ void main() {
       expect(name.contains('/'), isFalse);
       expect(name.contains('\\'), isFalse);
       expect(name.contains('..'), isFalse);
-      expect(name, startsWith('se_20261127_143005_'));
+      expect(name, startsWith('2026-11-27_14-30-05_'));
     });
 
-    test('parses native .meta.json sidecar cleanly', () {
+    test('parses native se_wav_recorder .meta.json sidecar cleanly', () {
       final rec = RecordingRecord.fromSidecarJson(
         directoryPath: '/tmp/rec',
         baseFilename: 'se_test',
         json: {
-          'route_mode': 'mic_or_line_live_dsp',
-          'track_selection': 'paired',
-          'sample_rate_hz': 48000,
-          'channels': 2,
-          'bits_per_sample': 24,
-          'source_device': 'USB Mic',
-          'output_device': 'Headphones',
-          'profile_id': 'factory-speech',
-          'profile_name': 'Speech / Podcast',
-          'frames_written': 48000,
-          'duration_sec': 1.0,
-          'dropped_frames': 0,
-          'queue_overflows': 0,
-          'interruption_reason': '',
-          'started_at_utc': '2026-11-27T12:00:00Z',
-          'raw_file': '/tmp/rec/se_test_raw.wav',
-          'processed_file': '/tmp/rec/se_test_processed.wav',
+          'schemaVersion': 1,
+          'routeMode': 'test_signal',
+          'trackSelection': 'paired',
+          'sourceDeviceName': 'Built-in Test Signal',
+          'outputDeviceName': 'None',
+          'durationSeconds': 1.0,
+          'startedAtUtc': '2026-11-27T12:00:00Z',
+          'endedAtUtc': '2026-11-27T12:00:01Z',
+          'files': {
+            'rawWav': 'se_test_raw.wav',
+            'processedWav': 'se_test_processed.wav',
+          },
+          'format': {
+            'sampleRateHz': 48000,
+            'channels': 2,
+            'bitDepth': 24,
+          },
+          'soundProfileSnapshot': {
+            'id': 'factory-speech-podcast',
+            'name': 'Speech / Podcast',
+          },
+          'health': {
+            'droppedFrames': 0,
+            'queueOverflows': 0,
+            'inputClipped': false,
+            'outputClipped': false,
+          },
         },
       );
-      expect(rec.routeMode, LiveRouteMode.micOrLineLiveDsp);
-      expect(rec.trackSelection, RecordingTrackSelection.paired);
-      expect(rec.bitsPerSample, 24);
-      expect(rec.hadDropouts, isFalse);
+      expect(rec.routeMode, 'test_signal');
+      expect(rec.trackSelection, 'paired');
+      expect(rec.bitDepth, 24);
+      expect(rec.health.hasIssues, isFalse);
     });
   });
 
-  group('Phase 5 Gating Invariant', () {
-    test('whole-computer live processing remains strictly gated on Windows & non-Windows', () {
+  group('Honest Capability & Phase 5 / Web Gating Invariants', () {
+    test('Phase 5 whole-computer processing remains strictly disabled on all platforms', () {
+      for (final name in ['Windows', 'Linux', 'Android', 'Web']) {
+        final caps = PlatformCapabilities.forPlatformName(name);
+        expect(caps.wholeComputerLiveProcessing.supported, isFalse);
+      }
+    });
+
+    test('live mic, output render, and loopback remain pending until platform stream wiring', () {
       final win = PlatformCapabilities.forPlatformName('Windows');
-      final lin = PlatformCapabilities.forPlatformName('Linux');
-      final and = PlatformCapabilities.forPlatformName('Android');
-      expect(win.wholeComputerLiveProcessing.supported, isFalse);
-      expect(lin.wholeComputerLiveProcessing.supported, isFalse);
-      expect(and.wholeComputerLiveProcessing.supported, isFalse);
-      expect(win.loopbackCaptureOnly.supported, isTrue);
-      expect(and.loopbackCaptureOnly.supported, isFalse);
+      expect(win.roomAnalyzerMic.supported, isFalse);
+      expect(win.liveMicBalancing.supported, isFalse);
+      expect(win.liveOutputRendering.supported, isFalse);
+      expect(win.loopbackCaptureOnly.supported, isFalse);
+    });
+
+    test('Flutter Web marks all audio features unavailable (dart:ffi unsupported on Web)', () {
+      final web = PlatformCapabilities.forPlatformName('Web');
+      expect(web.nativeTestSignalDsp.supported, isFalse);
+      expect(web.roomAnalyzerMic.supported, isFalse);
+      expect(web.liveMicBalancing.supported, isFalse);
+      expect(web.liveOutputRendering.supported, isFalse);
+      expect(web.wavRecordingTestSignal.supported, isFalse);
+      expect(web.wavRecordingMic.supported, isFalse);
+      expect(web.loopbackCaptureOnly.supported, isFalse);
+      expect(web.wholeComputerLiveProcessing.supported, isFalse);
+
+      final stub = WebUnavailableAudioEngine();
+      expect(stub.isNativeLoaded, isFalse);
+      expect(stub.loadError, contains('dart:ffi'));
+      stub.dispose();
     });
   });
 }

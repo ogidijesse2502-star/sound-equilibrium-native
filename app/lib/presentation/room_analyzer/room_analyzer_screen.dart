@@ -20,9 +20,9 @@ class RoomAnalyzerScreen extends StatefulWidget {
 class _RoomAnalyzerScreenState extends State<RoomAnalyzerScreen> {
   final _positionLabelCtrl = TextEditingController(text: 'Desk Center');
   final _positionNotesCtrl = TextEditingController();
-  final _roomSizeCtrl = TextEditingController();
   final _speakersCtrl = TextEditingController();
-  final _subwooferCtrl = TextEditingController();
+  final _microphoneCtrl = TextEditingController();
+  final _roomNotesCtrl = TextEditingController();
 
   @override
   void initState() {
@@ -32,18 +32,18 @@ class _RoomAnalyzerScreenState extends State<RoomAnalyzerScreen> {
 
   void _syncRoomFields() {
     final p = widget.controller.systemProfile;
-    _roomSizeCtrl.text = p.roomSizeDescription;
     _speakersCtrl.text = p.speakers;
-    _subwooferCtrl.text = p.subwoofer;
+    _microphoneCtrl.text = p.microphone;
+    _roomNotesCtrl.text = p.roomNotes;
   }
 
   @override
   void dispose() {
     _positionLabelCtrl.dispose();
     _positionNotesCtrl.dispose();
-    _roomSizeCtrl.dispose();
     _speakersCtrl.dispose();
-    _subwooferCtrl.dispose();
+    _microphoneCtrl.dispose();
+    _roomNotesCtrl.dispose();
     super.dispose();
   }
 
@@ -274,17 +274,6 @@ class _RoomAnalyzerScreenState extends State<RoomAnalyzerScreen> {
                       children: [
                         Expanded(
                           child: TextField(
-                            controller: _roomSizeCtrl,
-                            decoration: const InputDecoration(
-                              labelText: 'Room Size & Surfaces',
-                              border: OutlineInputBorder(),
-                              isDense: true,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: TextField(
                             controller: _speakersCtrl,
                             decoration: const InputDecoration(
                               labelText: 'Speakers / Monitors',
@@ -296,9 +285,20 @@ class _RoomAnalyzerScreenState extends State<RoomAnalyzerScreen> {
                         const SizedBox(width: 10),
                         Expanded(
                           child: TextField(
-                            controller: _subwooferCtrl,
+                            controller: _microphoneCtrl,
                             decoration: const InputDecoration(
-                              labelText: 'Subwoofer (optional)',
+                              labelText: 'Microphone',
+                              border: OutlineInputBorder(),
+                              isDense: true,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: TextField(
+                            controller: _roomNotesCtrl,
+                            decoration: const InputDecoration(
+                              labelText: 'Room Size / Placement Notes',
                               border: OutlineInputBorder(),
                               isDense: true,
                             ),
@@ -309,9 +309,9 @@ class _RoomAnalyzerScreenState extends State<RoomAnalyzerScreen> {
                           onPressed: () {
                             ctrl.updateSystemProfile(
                               ctrl.systemProfile.copyWith(
-                                roomSizeDescription: _roomSizeCtrl.text,
                                 speakers: _speakersCtrl.text,
-                                subwoofer: _subwooferCtrl.text,
+                                microphone: _microphoneCtrl.text,
+                                roomNotes: _roomNotesCtrl.text,
                                 updatedAtUtc: DateTime.now().toUtc(),
                               ),
                             );

@@ -14,6 +14,25 @@ class SchemaMigrator {
       copy['schemaVersion'] = 1;
     }
 
+    /* Normalize legacy flat eqBandGainsDb payloads into nested eq map */
+    if (copy['eq'] == null && copy['eqBandGainsDb'] is List) {
+      copy['eq'] = {
+        'enabled': copy['eqEnabled'] ?? true,
+        'gainsDb': copy['eqBandGainsDb'],
+      };
+    }
+
+    /* Normalize legacy flat maxCutDb / maxBoostDb into nested leveler map */
+    if (copy['leveler'] == null &&
+        (copy['maxCutDb'] is num || copy['maxBoostDb'] is num || copy['balanceStrength'] is num)) {
+      copy['leveler'] = {
+        'enabled': copy['levelerEnabled'] ?? true,
+        if (copy['balanceStrength'] is num) 'strength': copy['balanceStrength'],
+        if (copy['maxBoostDb'] is num) 'maxBoostDb': (copy['maxBoostDb'] as num).toDouble().abs(),
+        if (copy['maxCutDb'] is num) 'maxCutDb': (copy['maxCutDb'] as num).toDouble().abs(),
+      };
+    }
+
     if (copy['leveler'] is Map<String, dynamic>) {
       final lev = Map<String, dynamic>.from(copy['leveler'] as Map<String, dynamic>);
       if (lev['maxCutDb'] is num) {

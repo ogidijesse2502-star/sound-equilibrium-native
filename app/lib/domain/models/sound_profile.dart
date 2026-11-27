@@ -54,6 +54,9 @@ class SoundProfile {
     this.limiterReleaseMs = 60.0,
   }) : assert(eqBandGainsDb.length == 10);
 
+  static const int currentSchemaVersion = 1;
+  static const int eqBandCount = 10;
+
   static const List<int> eqBandCenterFreqsHz = [
     31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000,
   ];

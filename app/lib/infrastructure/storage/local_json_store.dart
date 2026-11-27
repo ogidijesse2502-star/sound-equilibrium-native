@@ -7,11 +7,12 @@ import '../../domain/models/recording_models.dart';
 import '../../domain/models/room_analyzer_models.dart';
 import '../../domain/models/sound_profile.dart';
 import '../../domain/services/schema_migrator.dart';
+import 'app_store.dart';
 
 /// Local-first versioned JSON persistence (Phases 1, 3, 4).
 /// Keeps settings, Room Analyzer sessions, and SoundProfiles strictly separate
 /// from the user-visible WAV recording directory.
-class LocalJsonStore {
+class LocalJsonStore implements AppStore {
   LocalJsonStore({required String appDataDirPath, required String defaultRecordingsDirPath})
       : _appDataDir = Directory(appDataDirPath),
         _recordingsDir = Directory(defaultRecordingsDirPath);

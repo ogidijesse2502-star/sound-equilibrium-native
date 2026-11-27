@@ -9,7 +9,7 @@ import '../domain/models/platform_capabilities.dart';
 import '../domain/models/sound_profile.dart';
 import '../domain/services/schema_migrator.dart';
 import '../infrastructure/audio/audio_engine_gateway.dart';
-import '../infrastructure/storage/local_json_store.dart';
+import '../infrastructure/storage/app_store.dart';
 
 /// Phase 2 & Phase 3 Application Controller: Live Dynamic Balancing & SoundProfiles.
 /// Enforces atomic profile updates (EQ + dynamics together), factory profile
@@ -28,7 +28,7 @@ class LiveBalanceController extends ChangeNotifier {
   }
 
   final AudioEngineGateway engine;
-  final LocalJsonStore store;
+  final AppStore store;
   final PlatformCapabilities capabilities;
 
   StreamSubscription<MeterSnapshot>? _meterSub;
@@ -87,6 +87,18 @@ class LiveBalanceController extends ChangeNotifier {
     if (mode == LiveRouteMode.loopbackCaptureOnly &&
         !capabilities.loopbackCaptureOnly.supported) {
       _statusMessage = capabilities.loopbackCaptureOnly.reason;
+      notifyListeners();
+      return;
+    }
+    if (mode == LiveRouteMode.micMonitor &&
+        !capabilities.liveMicBalancing.supported) {
+      _statusMessage = capabilities.liveMicBalancing.reason;
+      notifyListeners();
+      return;
+    }
+    if (mode == LiveRouteMode.testSignal &&
+        !capabilities.nativeTestSignalDsp.supported) {
+      _statusMessage = capabilities.nativeTestSignalDsp.reason;
       notifyListeners();
       return;
     }

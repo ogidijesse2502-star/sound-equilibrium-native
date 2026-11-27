@@ -7,7 +7,7 @@ import '../domain/models/live_engine_state.dart';
 import '../domain/models/room_analyzer_models.dart';
 import '../domain/services/report_formatter.dart';
 import '../infrastructure/audio/audio_engine_gateway.dart';
-import '../infrastructure/storage/local_json_store.dart';
+import '../infrastructure/storage/app_store.dart';
 
 /// Phase 1 Application Controller: Room Analyzer workspace.
 /// Handles equipment/room profile, explicit microphone selection, live FFT
@@ -20,7 +20,7 @@ class RoomAnalyzerController extends ChangeNotifier {
   });
 
   final AudioEngineGateway engine;
-  final LocalJsonStore store;
+  final AppStore store;
 
   SystemProfile _systemProfile = SystemProfile(
     id: 'default-room',

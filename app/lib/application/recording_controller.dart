@@ -4,7 +4,7 @@ import '../domain/models/live_engine_state.dart';
 import '../domain/models/recording_models.dart';
 import '../domain/models/sound_profile.dart';
 import '../infrastructure/audio/audio_engine_gateway.dart';
-import '../infrastructure/storage/local_json_store.dart';
+import '../infrastructure/storage/app_store.dart';
 
 /// Phase 4 Application Controller: Local WAV PCM Recording & Recording Library.
 /// Uses the native engine's non-blocking bounded SPSC queue + worker thread;
@@ -16,7 +16,7 @@ class RecordingController extends ChangeNotifier {
   });
 
   final AudioEngineGateway engine;
-  final LocalJsonStore store;
+  final AppStore store;
 
   RecordingTrackSelection _trackSelection = RecordingTrackSelection.paired;
   RecordingSampleFormat _sampleFormat = RecordingSampleFormat.pcm24;

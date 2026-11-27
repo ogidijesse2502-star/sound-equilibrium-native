@@ -2,7 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../application/live_balance_controller.dart';
-import '../../domain/models/audio_device.dart';
 import '../../domain/models/live_engine_state.dart';
 import '../../domain/models/sound_profile.dart';
 import '../theme/app_theme.dart';
@@ -53,9 +52,11 @@ class LiveBalanceScreen extends StatelessWidget {
                   ),
                   icon: Icon(controller.isRunning ? Icons.stop : Icons.play_arrow),
                   label: Text(controller.isRunning ? 'Stop Engine' : 'Start Live Engine'),
-                  onPressed: controller.isRunning
-                      ? controller.stopLiveEngine
-                      : controller.startLiveEngine,
+                  onPressed: !caps.nativeTestSignalDsp.supported
+                      ? null
+                      : (controller.isRunning
+                          ? controller.stopLiveEngine
+                          : controller.startLiveEngine),
                 ),
               ],
             ),
@@ -90,20 +91,30 @@ class LiveBalanceScreen extends StatelessWidget {
                       runSpacing: 10,
                       crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
-                        ChoiceChip(
-                          label: const Text('Built-in Test Signal'),
-                          selected: controller.routeMode == LiveRouteMode.testSignal,
-                          onSelected: (_) => controller.setRouteMode(LiveRouteMode.testSignal),
+                        Tooltip(
+                          message: caps.nativeTestSignalDsp.reason,
+                          child: ChoiceChip(
+                            label: const Text('Built-in Test Signal (DSP Component)'),
+                            selected: controller.routeMode == LiveRouteMode.testSignal,
+                            onSelected: caps.nativeTestSignalDsp.supported
+                                ? (_) => controller.setRouteMode(LiveRouteMode.testSignal)
+                                : null,
+                          ),
                         ),
-                        ChoiceChip(
-                          label: const Text('Mic / Line Input -> Live DSP'),
-                          selected: controller.routeMode == LiveRouteMode.micOrLineLiveDsp,
-                          onSelected: (_) => controller.setRouteMode(LiveRouteMode.micOrLineLiveDsp),
+                        Tooltip(
+                          message: caps.liveMicBalancing.reason,
+                          child: ChoiceChip(
+                            label: const Text('Mic / Line Input -> Live DSP (Pending Stream Wiring)'),
+                            selected: controller.routeMode == LiveRouteMode.micMonitor,
+                            onSelected: caps.liveMicBalancing.supported
+                                ? (_) => controller.setRouteMode(LiveRouteMode.micMonitor)
+                                : null,
+                          ),
                         ),
                         Tooltip(
                           message: caps.loopbackCaptureOnly.reason,
                           child: ChoiceChip(
-                            label: const Text('Windows Output Loopback (Capture/Record Only)'),
+                            label: const Text('Windows Output Loopback (Capture/Record Only — Pending)'),
                             selected: controller.routeMode == LiveRouteMode.loopbackCaptureOnly,
                             onSelected: caps.loopbackCaptureOnly.supported
                                 ? (_) => controller.setRouteMode(LiveRouteMode.loopbackCaptureOnly)

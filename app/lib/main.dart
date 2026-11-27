@@ -1,31 +1,26 @@
-import 'dart:io';
-
 import 'package:flutter/material.dart';
-import 'package:path/path.dart' as p;
 
 import 'application/live_balance_controller.dart';
 import 'application/recording_controller.dart';
 import 'application/room_analyzer_controller.dart';
 import 'domain/models/platform_capabilities.dart';
-import 'infrastructure/audio/native_ffi_engine.dart';
-import 'infrastructure/storage/local_json_store.dart';
+import 'infrastructure/audio/audio_engine_factory.dart';
+import 'infrastructure/storage/store_factory.dart';
 import 'presentation/shell/app_shell.dart';
 import 'presentation/theme/app_theme.dart';
 
+/// Platform-safe entry point:
+/// - Never imports dart:ffi or dart:io directly so Flutter Web compiles cleanly.
+/// - On native targets: binds dart:ffi NativeFfiAudioEngine + LocalJsonStore.
+/// - On Flutter Web: uses WebUnavailableAudioEngine + MemoryWebStore and marks
+///   Web audio features explicitly unavailable.
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
-  final home = Platform.environment['USERPROFILE'] ??
-      Platform.environment['HOME'] ??
-      Directory.current.path;
-
-  final store = LocalJsonStore(
-    appDataDirPath: p.join(home, '.sound_equilibrium', 'app_data'),
-    defaultRecordingsDirPath: p.join(home, 'SoundEquilibriumRecordings'),
-  );
+  final store = createPlatformStore();
   await store.ensureDirectories();
 
-  final engine = NativeFfiAudioEngine();
+  final engine = createPlatformAudioEngine();
   final capabilities = PlatformCapabilities.forCurrentPlatform();
 
   final roomAnalyzerController = RoomAnalyzerController(engine: engine, store: store);

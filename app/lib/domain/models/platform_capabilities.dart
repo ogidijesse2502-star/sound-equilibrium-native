@@ -1,6 +1,13 @@
+import 'package:flutter/foundation.dart';
+
 /// Honest per-platform audio capabilities per ADR-0001.
-/// Unsupported features must be rendered as disabled/unavailable with a reason,
-/// never as fake enabled controls.
+/// Distinguishes between implemented native C++17 DSP/recording components
+/// (verified with built-in test signal on Linux) and end-to-end platform
+/// audio streams (microphone capture, output rendering, loopback capture,
+/// and gated Phase 5 virtual routing).
+///
+/// Unsupported or unwired features are rendered as disabled/unavailable with
+/// an explicit reason — never as fake enabled controls.
 enum TargetPlatformSlice { windows, android, web, linuxDev }
 
 class CapabilitySupport {
@@ -16,97 +23,136 @@ class CapabilitySupport {
 class PlatformCapabilities {
   const PlatformCapabilities({
     required this.slice,
+    required this.platformName,
+    required this.nativeTestSignalDsp,
     required this.roomAnalyzerMic,
     required this.liveMicBalancing,
+    required this.liveOutputRendering,
+    required this.wavRecordingTestSignal,
     required this.wavRecordingMic,
     required this.loopbackCaptureOnly,
     required this.wholeComputerLiveProcessing,
   });
 
   final TargetPlatformSlice slice;
+  final String platformName;
+
+  /// Native C++17 DSP core driven via dart:ffi built-in test signal.
+  final CapabilitySupport nativeTestSignalDsp;
+
+  /// Live microphone capture into Room Analyzer FFT (pending platform stream wiring).
   final CapabilitySupport roomAnalyzerMic;
+
+  /// Live microphone/line-in capture into C++17 DSP (pending platform stream wiring).
   final CapabilitySupport liveMicBalancing;
+
+  /// Live output rendering to selected physical speakers/headphones (pending platform stream wiring).
+  final CapabilitySupport liveOutputRendering;
+
+  /// Local WAV PCM + .meta.json recording from built-in test signal via native SPSC worker.
+  final CapabilitySupport wavRecordingTestSignal;
+
+  /// Local WAV PCM recording from real microphone/line input (pending platform stream wiring).
   final CapabilitySupport wavRecordingMic;
+
+  /// Windows selected-output WASAPI loopback capture (record-only; NOT system-wide processing; pending wiring).
   final CapabilitySupport loopbackCaptureOnly;
+
+  /// Phase 5 whole-computer live processing — strictly gated on Windows 10/11 hardware verification.
   final CapabilitySupport wholeComputerLiveProcessing;
 
-  static PlatformCapabilities forCurrentPlatform({
-    required bool isWindows,
-    required bool isAndroid,
-    required bool isWeb,
-  }) {
-    if (isWindows) {
+  static PlatformCapabilities forCurrentPlatform() {
+    if (kIsWeb) return forPlatformName('Web');
+    switch (defaultTargetPlatform) {
+      case TargetPlatform.windows:
+        return forPlatformName('Windows');
+      case TargetPlatform.android:
+        return forPlatformName('Android');
+      case TargetPlatform.linux:
+        return forPlatformName('Linux');
+      case TargetPlatform.macOS:
+        return forPlatformName('macOS');
+      case TargetPlatform.iOS:
+        return forPlatformName('iOS');
+      case TargetPlatform.fuchsia:
+        return forPlatformName('Linux');
+    }
+  }
+
+  static PlatformCapabilities forPlatformName(String name) {
+    final normalized = name.trim().toLowerCase();
+    if (normalized == 'windows') {
       return const PlatformCapabilities(
         slice: TargetPlatformSlice.windows,
+        platformName: 'Windows',
+        nativeTestSignalDsp: CapabilitySupport(
+          supported: true,
+          reason: 'C++17 DSP core available via dart:ffi (pending MSVC Windows DLL build verification).',
+        ),
         roomAnalyzerMic: CapabilitySupport(
-          supported: true,
-          reason: 'Supported via Windows WASAPI microphone capture (relative dBFS).',
-        ),
-        liveMicBalancing: CapabilitySupport(
-          supported: true,
-          reason: 'Supported via Windows WASAPI capture + native C++17 DSP + selected output.',
-        ),
-        wavRecordingMic: CapabilitySupport(
-          supported: true,
-          reason: 'Supported via non-blocking SPSC queue to local WAV PCM + sidecar JSON.',
-        ),
-        loopbackCaptureOnly: CapabilitySupport(
-          supported: true,
-          reason:
-              'Selected-output WASAPI loopback CAPTURE ONLY (records playback; does not process desktop audio).',
-        ),
-        wholeComputerLiveProcessing: CapabilitySupport(
           supported: false,
-          reason:
-              'Phase 5 GATED: requires Windows 10/11 hardware verification of the provisional virtual-endpoint route, licensing, crash recovery, device changes, reboot, bypass, and restore.',
-        ),
-      );
-    }
-    if (isAndroid) {
-      return const PlatformCapabilities(
-        slice: TargetPlatformSlice.android,
-        roomAnalyzerMic: CapabilitySupport(
-          supported: true,
-          reason: 'Supported via microphone permission (relative uncalibrated readings).',
+          reason: 'Pending Windows WASAPI capture stream wiring and real-device verification.',
         ),
         liveMicBalancing: CapabilitySupport(
+          supported: false,
+          reason: 'Pending Windows WASAPI microphone/line capture stream wiring into native engine.',
+        ),
+        liveOutputRendering: CapabilitySupport(
+          supported: false,
+          reason: 'Pending Windows WASAPI output render stream wiring and real-device verification.',
+        ),
+        wavRecordingTestSignal: CapabilitySupport(
           supported: true,
-          reason: 'Supported for microphone input (Phase 6 Android Oboe slice).',
+          reason: 'Native C++17 non-blocking SPSC WAV + sidecar writer (pending Windows build verification).',
         ),
         wavRecordingMic: CapabilitySupport(
-          supported: true,
-          reason: 'Supported for microphone input to local WAV storage.',
+          supported: false,
+          reason: 'Pending Windows WASAPI microphone stream wiring into native engine.',
         ),
         loopbackCaptureOnly: CapabilitySupport(
           supported: false,
           reason:
-              'Phase 6 slice: requires Android MediaProjection consent and can be blocked by source apps.',
+              'Pending Windows WASAPI selected-output loopback stream wiring (capture/record only — NOT system-wide processing).',
         ),
         wholeComputerLiveProcessing: CapabilitySupport(
           supported: false,
-          reason: 'Not supported on Android: OS does not permit system-wide playback re-injection.',
+          reason:
+              'Phase 5 GATED: disabled until Windows 10/11 virtual-endpoint route, licensing, crash recovery, device-change, reboot, bypass, and restore checks pass on hardware.',
         ),
       );
     }
-    if (isWeb) {
+
+    if (normalized == 'web') {
       return const PlatformCapabilities(
         slice: TargetPlatformSlice.web,
+        platformName: 'Web',
+        nativeTestSignalDsp: CapabilitySupport(
+          supported: false,
+          reason: 'Unavailable on Flutter Web: dart:ffi native C++17 DSP does not run in browsers.',
+        ),
         roomAnalyzerMic: CapabilitySupport(
-          supported: true,
-          reason: 'Supported where browser microphone APIs permit (Phase 6 Web slice).',
+          supported: false,
+          reason: 'Unavailable on Flutter Web: Web Audio / AudioWorklet capture backend is not implemented in Phases 1–4.',
         ),
         liveMicBalancing: CapabilitySupport(
           supported: false,
-          reason: 'Phase 6 Web slice: requires browser AudioWorklet support.',
+          reason: 'Unavailable on Flutter Web: dart:ffi does not run on Web and no AudioWorklet DSP backend is implemented.',
+        ),
+        liveOutputRendering: CapabilitySupport(
+          supported: false,
+          reason: 'Unavailable on Flutter Web: no Web Audio output pipeline is implemented in Phases 1–4.',
+        ),
+        wavRecordingTestSignal: CapabilitySupport(
+          supported: false,
+          reason: 'Unavailable on Flutter Web: native C++17 WAV writer requires dart:ffi and local filesystem access.',
         ),
         wavRecordingMic: CapabilitySupport(
           supported: false,
-          reason: 'Phase 6 Web slice: browser-bounded download export.',
+          reason: 'Unavailable on Flutter Web: browser recording backend is not implemented in Phases 1–4.',
         ),
         loopbackCaptureOnly: CapabilitySupport(
           supported: false,
-          reason:
-              'Phase 6 Web slice: browser tab/display capture requires user choice and may omit audio.',
+          reason: 'Unavailable on Flutter Web: browser display/tab capture is not implemented in Phases 1–4.',
         ),
         wholeComputerLiveProcessing: CapabilitySupport(
           supported: false,
@@ -114,27 +160,80 @@ class PlatformCapabilities {
         ),
       );
     }
-    return const PlatformCapabilities(
+
+    if (normalized == 'android') {
+      return const PlatformCapabilities(
+        slice: TargetPlatformSlice.android,
+        platformName: 'Android',
+        nativeTestSignalDsp: CapabilitySupport(
+          supported: false,
+          reason: 'Pending Android NDK arm64-v8a / armeabi-v7a compilation and verification.',
+        ),
+        roomAnalyzerMic: CapabilitySupport(
+          supported: false,
+          reason: 'Pending Phase 6 Android Oboe microphone capture wiring and hardware verification.',
+        ),
+        liveMicBalancing: CapabilitySupport(
+          supported: false,
+          reason: 'Pending Phase 6 Android Oboe microphone stream wiring and hardware verification.',
+        ),
+        liveOutputRendering: CapabilitySupport(
+          supported: false,
+          reason: 'Pending Phase 6 Android Oboe output stream wiring and hardware verification.',
+        ),
+        wavRecordingTestSignal: CapabilitySupport(
+          supported: false,
+          reason: 'Pending Android NDK build and storage verification.',
+        ),
+        wavRecordingMic: CapabilitySupport(
+          supported: false,
+          reason: 'Pending Phase 6 Android Oboe microphone capture wiring.',
+        ),
+        loopbackCaptureOnly: CapabilitySupport(
+          supported: false,
+          reason: 'Phase 6 slice: requires Android MediaProjection consent and can be blocked by source apps.',
+        ),
+        wholeComputerLiveProcessing: CapabilitySupport(
+          supported: false,
+          reason: 'Not supported on Android: OS does not permit system-wide playback re-injection.',
+        ),
+      );
+    }
+
+    return PlatformCapabilities(
       slice: TargetPlatformSlice.linuxDev,
-      roomAnalyzerMic: CapabilitySupport(
+      platformName: name.isEmpty ? 'Linux' : name,
+      nativeTestSignalDsp: const CapabilitySupport(
         supported: true,
-        reason: 'Development test-signal & native C++17 FFT verification mode.',
+        reason: 'Native C++17 DSP core verified on Linux x86_64 using built-in test signal (libse_audio_engine.so).',
       ),
-      liveMicBalancing: CapabilitySupport(
-        supported: true,
-        reason: 'Development test-signal native C++17 DSP verification mode.',
-      ),
-      wavRecordingMic: CapabilitySupport(
-        supported: true,
-        reason: 'Supported via native C++17 non-blocking WAV recorder.',
-      ),
-      loopbackCaptureOnly: CapabilitySupport(
+      roomAnalyzerMic: const CapabilitySupport(
         supported: false,
-        reason: 'Windows WASAPI loopback capture is only available on Windows 10/11.',
+        reason: 'Pending platform microphone stream wiring (built-in test signal FFT verified in native C++17).',
       ),
-      wholeComputerLiveProcessing: CapabilitySupport(
+      liveMicBalancing: const CapabilitySupport(
         supported: false,
-        reason: 'Phase 5 GATED: Windows 10/11 target only, pending hardware verification.',
+        reason: 'Pending platform microphone capture stream wiring into native engine.',
+      ),
+      liveOutputRendering: const CapabilitySupport(
+        supported: false,
+        reason: 'Pending platform output rendering stream wiring into native engine.',
+      ),
+      wavRecordingTestSignal: const CapabilitySupport(
+        supported: true,
+        reason: 'Native C++17 non-blocking SPSC WAV + sidecar writer verified on Linux x86_64 with built-in test signal.',
+      ),
+      wavRecordingMic: const CapabilitySupport(
+        supported: false,
+        reason: 'Pending platform microphone stream wiring into native engine.',
+      ),
+      loopbackCaptureOnly: const CapabilitySupport(
+        supported: false,
+        reason: 'Windows selected-output WASAPI loopback is Windows 10/11 only (and pending Windows stream wiring).',
+      ),
+      wholeComputerLiveProcessing: const CapabilitySupport(
+        supported: false,
+        reason: 'Phase 5 GATED: Windows 10/11 target only, disabled until Windows hardware verification passes.',
       ),
     );
   }

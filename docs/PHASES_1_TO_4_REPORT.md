@@ -1,93 +1,119 @@
-# Sound Equilibrium — Phases 1–4 Engineering & Verification Report
+# Sound Equilibrium — Phases 1–4 Engineering & Verification Report (Rev 2)
 
 **Date:** 2026-11-27  
 **Repository:** `/home/user/sound_equilibrium`  
-**Scope Executed:** ADR-0001 clarifications + Phases 1, 2, 3, and 4 implementation.  
-**Phase 5 Status:** **STRICTLY GATED / DISABLED** in native C++ (`se_win_is_phase5_virtual_route_enabled() == 0`), Windows WASAPI adapter, and Flutter capability matrix until Windows 10/11 hardware and recovery checks pass.  
-**Reference Files Integrity:** `/home/user/uploads/` remains 100% untouched.
+**Host Tested:** `Linux e2b.local 6.1.189+ #1 SMP PREEMPT_DYNAMIC x86_64 GNU/Linux` (`g++ 14.2.0`, `python3`; **no Flutter/Dart SDK, no CMake, no Windows SDK, no Android NDK**)  
+**Reference Files Integrity:** `/home/user/uploads/` and all prior archive files remain 100% untouched.  
+**Phase 5 Status:** **DISABLED / STRICTLY GATED** (`se_win_is_phase5_virtual_route_enabled() == 0` in C++ and `PlatformCapabilities.wholeComputerLiveProcessing.supported == false` across all platforms) until Windows 10/11 whole-computer routing, crash/reboot recovery, and device-change checks pass on hardware.
+
+> **Verification Policy:** The status **`verified`** is used **exclusively** for checks that actually executed on the stated target platform with reproducible logs captured below. Unrun checks, uncompiled targets, and unwired platform audio streams are explicitly marked **`pending`**, **`unavailable`**, or **`disabled / gated`**.
 
 ---
 
-## 1. Architecture Clarifications Applied to ADR-0001
+## 1. Component Implementation vs. End-to-End App Feature Status
 
-Before implementing Phases 1–4, two clarifying subsections were added to `docs/adr/ADR-0001-phase0-audio-architecture-and-windows-route.md`:
+A core distinction of Phases 1–4 is separating **implemented portable DSP / WAV recording components** (exercised on Linux `x86_64` with synthetic/test-signal buffers) from **end-to-end app features** (which require Flutter compilation/tests and real OS audio device streams):
 
-1. **Section 3.3.1 — Target-Specific C++17 Atomic Lock-Free Guarantees:**
-   - Every RT-path atomic is restricted to 32-bit-or-smaller types (`std::atomic<uint8_t>`, `std::atomic<uint32_t>`, `std::atomic<float>`), enforced at compile time via `static_assert(std::atomic<T>::is_always_lock_free)` across `x86_64` (Windows/Linux), `arm64-v8a` (Android/Windows ARM64), and 32-bit `armeabi-v7a` (Android).
-   - 64-bit counters (`frames_processed`, `sequence`, `rec_frames_written`) are mutated exclusively by the RT thread inside `TripleBuffer<SeMeterFrame>` (never shared via `std::atomic<uint64_t>` on the RT path), preventing any 32-bit helper-lock fallback.
-2. **Section 6.2 (Item 4) — Bounded Adaptive Leveler, Compressor, Limiter & Loudness-Matched A/B Specification:**
-   - Target level: `-18.0 dBFS` relative RMS (explicitly never labeled LUFS).
-   - Dual-detector activity gate: `15 ms` fast RMS gate with `3.0 dB` hysteresis around `noise_gate_floor_dbfs` (`[-80, -30]`, default `-50 dBFS`), freezing the `300 ms` slow level tracker during silence/decay tails (`250 ms` hold, `1500 ms` gentle unity decay) so silence and decaying speech tails are never boosted.
-   - Balance Strength presets (strictly distinct from 10-band EQ bars):
-     - `Gentle`: strength `0.25`, max boost `+4.0 dB`, max cut `8.0 dB`
-     - `Balanced`: strength `0.45`, max boost `+6.0 dB`, max cut `12.0 dB`
-     - `Strong`: strength `0.70`, max boost `+9.0 dB`, max cut `16.0 dB`
-   - Non-negative `max_boost_db` / `max_cut_db` magnitudes; attenuation-only `output_trim_db <= 0.0 dB` after the post-gain safety limiter; ceiling-safe loudness-matched Dry/Processed A/B comparison.
+| Phase | Capability | Portable C++17 Engine Component (`native/engine/`) | End-to-End App Feature (`app/` + Platform Audio I/O) |
+|---|---|---|---|
+| **Phase 1** | Room Analyzer FFT, Low/Mid/High relative dBFS, equipment `SystemProfile`, session storage, Markdown export | **verified (Linux `x86_64` unit test):** 4096-pt Hann FFT & relative band calculation on synthetic `1 kHz` sine & silence | **pending:** Flutter UI/storage/tests pending `flutter analyze` & `flutter test`; **live microphone input** pending platform audio stream wiring on real devices |
+| **Phase 2** | 10-band EQ, dual-detector adaptive leveler, stereo-linked compressor, safety limiter, loudness-matched A/B, 30 Hz telemetry | **verified (Linux `x86_64` unit test + Python `ctypes` FFI + TSan + ASan/UBSan):** synthetic tones, noise, transients, built-in test signal | **pending:** Flutter `dart:ffi` `NativeCallable.listener` integration pending Flutter SDK; **live microphone capture** and **live output rendering** pending platform audio stream wiring on real devices |
+| **Phase 3** | 6 read-only factory profiles, versioned `SoundProfile` v1, 10-band EQ curve matching, atomic live switching, custom profile CRUD | **verified (Linux `x86_64` unit test):** all 6 presets validated & atomically swapped mid-stream; EQ gain matches `se_eq_evaluate_curve_db()` within `0.0002 dB` | **pending:** Flutter profile UI, persistence, schema migration tests, and custom editor pending `flutter analyze` & `flutter test` |
+| **Phase 4** | Non-blocking SPSC WAV PCM writer (`16-bit`/`24-bit`, `raw`/`processed`/`paired`) + `.meta.json` sidecar | **verified (Linux `x86_64` unit test + Python stdlib `wave`/`json` + TSan + ASan/UBSan):** built-in test signal recorded with `dropped=0` | **pending:** Flutter Recording Library UI pending Flutter SDK; **live mic recording** and **Windows selected-output loopback recording (capture/record only)** pending platform stream wiring on real devices |
+| **Web Target** | Flutter Web audio capture, live DSP, and WAV recording | **unavailable:** `dart:ffi` does not run on Flutter Web | **unavailable (conditionally guarded):** conditional imports (`audio_engine_factory.dart`, `store_factory.dart`) exclude `dart:ffi`/`dart:io` on Web and route to `WebUnavailableAudioEngine` + `MemoryWebStore` (`PlatformCapabilities.forPlatformName('Web')` marks all audio features unsupported). Web compilation itself is **pending** `flutter analyze` / `flutter build web` |
+| **Phase 5** | Windows whole-computer live processing | **disabled / gated** (`se_win_is_phase5_virtual_route_enabled() == 0`) | **disabled / gated** (`PlatformCapabilities.wholeComputerLiveProcessing.supported == false`) until Windows 10/11 route, recovery, and device-change checks pass |
 
 ---
 
-## 2. What Changed (Files & Modules Created)
+## 2. Explicit Leveler Noise-Gate Case: `-48 dBFS` Room Noise vs. `-50 dBFS` Gate Floor
 
-### A. Production Portable C++17 Audio Engine (`native/engine/`, C ABI v2)
-- `native/engine/include/se_audio_engine.h` — Stable C ABI v2 covering Phase 1 (FFT spectrum snapshot), Phase 2 (DSP config, meter telemetry, bypass, loudness-matched A/B), Phase 3 (6 factory presets, exact EQ curve evaluator), Phase 4 (non-blocking WAV recorder + `.meta.json` sidecar), and gated Phase 5 enum.
-- `native/engine/src/se_triple_buffer.hpp` — Formally race-free O(1) wait-free `TripleBuffer<T>` using `std::atomic<uint8_t>` (`static_assert(is_always_lock_free)`).
-- `native/engine/src/se_spsc_ring.hpp` — Bounded lock-free power-of-two `SpscRingBuffer<T, Cap>` using `std::atomic<uint32_t>` (`static_assert(is_always_lock_free)`).
-- `native/engine/src/se_fft.hpp` — Phase 1 off-RT Hann-windowed 4096-point radix-2 FFT producing 64 logarithmic bins (`20 Hz – 20 kHz`), relative Low/Mid/High dBFS bands, and peak tonal frequency.
-- `native/engine/src/se_biquad_eq.hpp` — Phase 2/3 stereo 10-band RBJ peaking EQ (`31, 62, 125, 250, 500, 1k, 2k, 4k, 8k, 16k Hz`) with smoothed gain updates and exact complex transfer-function evaluation `evaluate_curve_db()`.
-- `native/engine/src/se_dynamics.hpp` — Phase 2 dual-detector adaptive leveler + stereo-linked soft-knee compressor + look-free post-gain safety limiter + attenuation-only output trim + ceiling-safe loudness-matched A/B.
-- `native/engine/src/se_wav_recorder.hpp` — Phase 4 non-blocking RT enqueue into a 16,384-frame SPSC ring + background writer thread emitting valid 16-bit or 24-bit PCM RIFF/WAVE files (`raw`, `processed`, or `paired`) and `.meta.json` sidecar metadata.
-- `native/engine/src/se_audio_engine.cpp` — Complete engine orchestration, 6 factory presets, deterministic built-in test signal generator, 30 Hz telemetry thread, and C ABI v2 exports.
-- `native/engine/tests/test_phases_1_to_4.cpp`, `native/engine/tests/test_ffi_phases_1_to_4.py`, `native/engine/Makefile` — Comprehensive native + FFI test suites and build targets (`test`, `tsan`, `asan`).
+### Behavior Analysis
+In `native/engine/src/se_dynamics.hpp` (`DynamicsChain::step_leveler`), the dual-detector activity gate uses:
+- Fast RMS detector (`15 ms` time constant) compared against `open_db = noise_gate_floor_dbfs` (`-50.0 dBFS` default) with `3.0 dB` closing hysteresis (`close_db = -53.0 dBFS`).
+- Slow RMS level tracker (`300 ms` time constant, frozen while gated) referenced to `-18.0 dBFS` relative RMS (never labeled LUFS).
 
-### B. Windows 10/11 WASAPI Platform Adapter (`native/platform/windows/`)
-- `native/platform/windows/CMakeLists.txt` — Builds `se_audio_engine.dll` combining the portable C++17 core and WASAPI adapter.
-- `native/platform/windows/se_wasapi_adapter.cpp` — COM/IMMDeviceEnumerator device discovery with runtime `IAudioClient3::GetSharedModeEnginePeriod` probing and explicit Phase 5 gate (`se_win_is_phase5_virtual_route_enabled()` hardcoded to `0`).
+For **steady `-48.0 dBFS` room noise** with **`noise_gate_floor_dbfs = -50.0 dBFS`**:
+1. **Is the signal treated as active?** **YES.** Because `-48.0 dBFS >= -50.0 dBFS` (`fast_db >= open_db`), the fast activity gate opens (`gate_active == 0`).
+2. **Can / will the leveler boost it?** **YES.** While active, the slow tracker converges to `-48.0 dBFS` and computes `desired_db = (-18.0 - (-48.0)) * balance_strength`, clamped to `+max_boost_db`. Under the `Balanced` preset (`balance_strength = 0.45`, `max_boost_db = +6.0 dB`), the leveler boosts the `-48.0 dBFS` room noise by **`+6.0 dB`** (measured `+5.99502 dB` after 3.0 s settling).
+3. **Mitigation & Expected Behavior:** A level-only fixed-threshold gate cannot distinguish steady `-48 dBFS` HVAC/fan noise from quiet speech when the gate floor sits below the ambient noise floor. Raising `noise_gate_floor_dbfs` above the room floor (e.g., to `-44.0 dBFS`) keeps the gate closed (`gate_active == 1`, `0.0 dB` boost), and quieter rooms (`-55.0 dBFS` noise at `-50.0 dBFS` floor) remain gated (`gate_active == 1`, `0.0 dB` boost). Users in noisy environments should raise `Noise-Gate Floor` in the Advanced Dynamics Drawer or reduce `Max Boost`.
 
-### C. Clean-Start Flutter 3.x / Dart 3.3+ Application (`app/`)
-- **Manifest & Lints:** `app/pubspec.yaml`, `app/analysis_options.yaml`
-- **Domain Models (`app/lib/domain/models/`):**
-  - `platform_capabilities.dart` — Honest per-platform capability matrix (Phase 5 gated everywhere; Windows loopback explicitly marked capture/record-only; Android/Web never claim system-wide processing).
-  - `audio_device.dart` — Explicit route modes, device kinds, permission states, and connection/silence/error states.
-  - `room_analyzer_models.dart` — `SystemProfile`, `SpectrumReading`, `PositionSample`, `AnalyzerSession` (strictly separated from `SoundProfile`).
-  - `sound_profile.dart` — Versioned `SoundProfile` v1 with 6 read-only factory profiles matching C++ presets byte-for-byte, 10-band EQ invariants, and `BalanceStrengthPreset`.
-  - `live_engine_state.dart` — `AbCompareMode` and `MeterSnapshot`.
-  - `recording_models.dart` — `RecordingTrackSelection`, `RecordingSampleFormat`, safe filename builder, and `.meta.json` sidecar parser.
-- **Domain Services (`app/lib/domain/services/`):**
-  - `schema_migrator.dart` — Forward-compatible schema migrations for `SoundProfile` and `AnalyzerSession`.
-  - `report_formatter.dart` — Uncalibrated relative-dBFS Room Analyzer Markdown report exporter.
-- **Infrastructure (`app/lib/infrastructure/`):**
-  - `storage/local_json_store.dart` — Local-first JSON persistence keeping app data separate from user WAV recording folder.
-  - `audio/audio_engine_gateway.dart` & `audio/native_ffi_engine.dart` — Production `dart:ffi` ABI v2 binding using Dart 3.1+ `NativeCallable.listener`.
-- **Application Controllers (`app/lib/application/`):**
-  - `room_analyzer_controller.dart`, `live_balance_controller.dart`, `recording_controller.dart`.
-- **Presentation (`app/lib/presentation/` & `app/lib/main.dart`):**
-  - `theme/app_theme.dart`, `shell/app_shell.dart`
-  - `room_analyzer/room_analyzer_screen.dart`, `room_analyzer/widgets/spectrum_painter.dart`
-  - `live_balance/live_balance_screen.dart`, `live_balance/widgets/{eq_bar_strip.dart,meter_panel.dart,advanced_dynamics_drawer.dart}`
-  - `recordings/recordings_screen.dart`
-- **Unit Tests (`app/test/`):**
-  - `sound_profile_test.dart`, `room_analyzer_and_recording_test.dart`.
+### Reproducible Linux `x86_64` Log (`test_phase2_leveler_room_noise_vs_gate`)
+```text
+[PASS] phase2_leveler_room_noise_vs_gate:
+  (-48dBFS @ -50dBFS floor => gate_active=0, leveler_gain=5.99502 dB [ACTIVE/BOOSTED]);
+  (-48dBFS @ -44dBFS floor => gate_active=1, leveler_gain=0 dB [GATED]);
+  (-55dBFS @ -50dBFS floor => gate_active=1, leveler_gain=0 dB [GATED])
+```
 
 ---
 
-## 3. Commands & Verification Matrix (Honest Status Taxonomy)
+## 3. Limiter Invariant Status (Combined DSP Test vs. Full System Invariant)
 
-Environment: `Linux e2b.local 6.1.189+ #1 SMP PREEMPT_DYNAMIC x86_64 GNU/Linux`, `g++ (Debian 14.2.0-19) 14.2.0`, `python3`. Flutter/Dart SDK, CMake, and Windows SDK are not installed in this Linux container.
+1. **Combined C++17 DSP Unit Test (`verified` on Linux `x86_64` — sample-peak only):**
+   - `test_phase2_combined_eq_comp_limiter_ac_chain()` runs **10-band EQ (`+12 dB` @ `1 kHz` & `4 kHz`) + Adaptive Leveler (`strength=0.70, max_boost=+9 dB`) + Stereo-Linked Compressor (`-18 dBFS, 4:1, 6 dB knee`) + Post-Gain Safety Limiter (`-1.0 dBFS`) + attempted `+6 dB` output trim (clamped to `0.0 dB`)** simultaneously on stereo AC multi-tone (`1 kHz + 4 kHz`) bursts with 2:1 L/R balance (`L = 2 * R`) and quiet-to-loud step transients.
+   - Reproducible log:
+     ```text
+     [PASS] phase2_combined_eq_comp_limiter_ac_chain:
+       post_eq_over_zero=1, worst_comp_gr=-17.0303 dB, worst_lim_gr=-8.67886 dB,
+       max_out_abs=0.891251 (ceiling=0.891251), stereo 2:1 ratio preserved
+     ```
+2. **Full Limiter Invariant (`pending`):**
+   - Marked **`pending`** because:
+     1. The current limiter enforces a **sample-peak** ceiling (`|x[n]| <= ceiling_lin`), not an oversampled inter-sample true-peak (ISP) ceiling after DAC reconstruction or OS sample-rate conversion.
+     2. End-to-end invariance across real OS capture/render float↔PCM conversion, WASAPI/Oboe resamplers, arbitrary dynamic EQ/compressor automation changes, and real target hardware (Windows, Android) has not yet been tested.
 
-| Check ID | Scope | Command / Method | Status | Evidence / Notes |
+---
+
+## 4. Target-Specific Atomic Lock-Free Verification Matrix
+
+All RT-path atomics in `native/engine/src/` are restricted to `std::atomic<uint8_t>`, `std::atomic<uint32_t>`, and `std::atomic<float>` guarded by `static_assert(std::atomic<T>::is_always_lock_free)` (64-bit counters stay RT-thread-private inside `TripleBuffer<SeMeterFrame>`). Each target remains **`pending`** until compiled on that target toolchain:
+
+| Target Architecture / Toolchain | Compile-Time `is_always_lock_free` Check Status | Evidence |
+|---|---|---|
+| **Linux `x86_64` (`g++ 14.2.0`, `-std=c++17`)** | **verified** | Compiled cleanly with `-Wall -Wextra -Werror` (standard, TSan, and ASan/UBSan builds). |
+| **Windows `x64` (MSVC / VS 2022)** | **pending** | Not compiled in this Linux container (no MSVC / Windows SDK). |
+| **Windows `ARM64` (MSVC)** | **pending** | Not compiled. |
+| **Android `arm64-v8a` (NDK Clang)** | **pending** | Not compiled (no Android NDK). |
+| **Android `armeabi-v7a` (NDK Clang, 32-bit)** | **pending** | Not compiled (no Android NDK). |
+| **macOS `arm64` / `x86_64` (Apple Clang)** | **pending** | Not compiled. |
+
+---
+
+## 5. Flutter Web Conditional Architecture (No `dart:ffi` on Web)
+
+Because `dart:ffi` and `dart:io` do not run on Flutter Web:
+- `app/lib/infrastructure/audio/audio_engine_factory.dart` conditionally imports `audio_engine_factory_native.dart` (`if (dart.library.ffi)`) vs `audio_engine_factory_stub.dart` (`WebUnavailableAudioEngine`).
+- `app/lib/infrastructure/storage/store_factory.dart` conditionally imports `store_factory_io.dart` (`if (dart.library.io)`) vs `store_factory_stub.dart` (`MemoryWebStore`).
+- `app/lib/main.dart` contains zero `dart:ffi` or `dart:io` imports.
+- `app/lib/domain/models/platform_capabilities.dart` uses `kIsWeb` and `defaultTargetPlatform` and explicitly marks **all Flutter Web audio features unavailable** (`supported: false`) with clear explanatory messages until a future Web Audio / AudioWorklet backend is implemented.
+- **Verification status:** **pending** (`flutter analyze`, `flutter test`, and `flutter build web` have not yet been executed because Flutter SDK is not installed in this container).
+
+---
+
+## 6. Complete Verification Log & Status Table
+
+| Check ID | Scope & Target Platform | Command | Status | Evidence / Reason |
 |---|---|---|---|---|
-| `P14-01` | C++17 Production Engine Build & Unit Suite (Phases 1–4) | `cd native/engine && make clean && make test` (`-std=c++17 -Wall -Wextra -Werror`) | **verified** | Exit `0`, zero compiler warnings. Verified: Phase 1 FFT `996.094 Hz` peak for `1 kHz` sine; Phase 2 EQ measured vs curve within `0.0002 dB` (`+5.77957` vs `+5.77969 dB`, `-5.77981` vs `-5.77969 dB`); compressor GR `-9.00003 dB` on 4:1 ratio; limiter ceiling & 3:1 stereo image preserved; loudness-matched A/B (`-26.53` vs `-26.91 dBFS`); all 6 factory presets applied mid-stream; paired 24-bit WAV (`~24,000` frames, `dropped=0`) + `.meta.json` valid under concurrent 200-swap UI/FFT/meter stress. |
-| `P14-02` | C ABI v2 Python `ctypes` + stdlib `wave`/`json` FFI Integration | `python3 tests/test_ffi_phases_1_to_4.py` (invoked by `make test`) | **verified** | Exit `0`. Verified ABI `v2`, 14 async 30 Hz telemetry callbacks, live factory preset apply, paired 16-bit stereo 48 kHz WAV decoding via stdlib `wave` (equal frame counts, distinct raw vs processed PCM), and `.meta.json` validation via `json.load`. |
-| `P14-03` | ThreadSanitizer Race Check (Phases 1–4 Concurrent Stress) | `cd native/engine && make tsan` (`-fsanitize=thread -g -O1`) | **verified** | Exit `0`, zero data races across RT audio thread, 30 Hz telemetry thread, WAV disk writer thread, and UI parameter/FFT swap threads. |
-| `P14-04` | AddressSanitizer + UBSan Memory & UB Check | `cd native/engine && make asan` (`-fsanitize=address,undefined -g -O1`) | **verified** | Exit `0`, zero leaks, zero buffer overflows, zero undefined behavior (dead-branch `-Werror=array-bounds` resolved via `static_assert(kChunkN < kFftN)`). |
-| `P14-05` | Windows WASAPI Adapter (`native/platform/windows/`) | Code review of `CMakeLists.txt` & `se_wasapi_adapter.cpp` | **source-reviewed / pending Windows verification** | Cannot compile or execute COM/WASAPI (`mmdeviceapi.h`, `audioclient.h`) on Linux without Windows SDK/MSVC. |
-| `P14-06` | Flutter Static Analysis & Dart Unit Tests (`app/`) | `flutter analyze` & `flutter test` | **blocked / pending Flutter SDK** | `flutter` and `dart` binaries are unavailable in this Linux sandbox; all Dart code and unit tests are authored and source-reviewed, pending execution on a machine with Flutter 3.x / Dart 3.3+ SDK. |
-| `P14-07` | Windows 10/11 Hardware Live I/O, Loopback Capture & Recovery | Real Windows 10/11 machine with mic, speakers/headphones | **pending Windows verification** | Must run real-device capture, WASAPI loopback recording, device unplug/sleep recovery, and acoustic latency tests on Windows 10/11 hardware. |
+| `V-01` | C++17 Native Engine Unit Suite (Linux `x86_64`) | `cd native/engine && make clean && make test` | **verified** | Exit `0`, zero `-Wall -Wextra -Werror` warnings. All 7 C++ tests passed (`phase1_room_analyzer_fft`, `phase2_eq_matches_curve`, `phase2_dynamics_and_ab`, `phase2_leveler_room_noise_vs_gate`, `phase2_combined_eq_comp_limiter_ac_chain`, `phase3_factory_profiles`, `phase4_recording_and_concurrency`). |
+| `V-02` | C ABI v2 Python `ctypes` + stdlib `wave`/`json` FFI (Linux `x86_64`) | `python3 tests/test_ffi_phases_1_to_4.py` | **verified** | Exit `0`. `callbacks=14`, paired 16-bit 48 kHz stereo WAV decoded via stdlib `wave`, distinct raw/processed PCM, `.meta.json` validated via `json.load`. |
+| `V-03` | ThreadSanitizer Concurrent Stress (Linux `x86_64`) | `cd native/engine && make tsan` | **verified** | Exit `0`, zero data races across RT audio thread, 30 Hz telemetry thread, WAV disk writer thread, and UI parameter/FFT swap threads. |
+| `V-04` | AddressSanitizer + UBSan (Linux `x86_64`) | `cd native/engine && make asan` | **verified** | Exit `0`, zero leaks, zero buffer overflows, zero UB. |
+| `V-05` | Flutter Static Analysis & Dart Unit Tests (`app/`) | `cd app && flutter pub get && flutter analyze && flutter test` | **pending** | Flutter/Dart SDK unavailable in sandbox. |
+| `V-06` | Flutter Web Conditional Compile Check | `cd app && flutter build web` | **pending** | Flutter SDK unavailable in sandbox. |
+| `V-07` | Windows WASAPI Adapter Build (`native/platform/windows/`) | `cmake -S native/platform/windows -B build-win ...` | **pending** | MSVC & Windows SDK unavailable in sandbox (`se_wasapi_adapter.cpp` currently implements device enumeration + `IAudioClient3` period probing + gated Phase 5 stub; live stream loops are not yet wired). |
+| `V-08` | Live Microphone Input, Output Rendering & Selected-Output Loopback | Real Windows 10/11 (and Android) audio hardware | **pending** | Platform audio capture/render/loopback streams are not yet wired into `se_audio_engine_process_block()` or exercised on real devices. |
+| `V-09` | Full End-to-End Limiter Invariant (including true-peak / platform streams) | Real platform streams + combined EQ/leveler/comp/limiter stress | **pending** | Only synthetic Linux `x86_64` sample-peak DSP unit test has run (`V-01`). |
+| `V-10` | Target Atomic `is_always_lock_free` (Windows x64/ARM64, Android arm64/v7a, macOS) | Native cross/target builds | **pending** | Only Linux `x86_64` compiled so far (`V-01`). |
+| `V-11` | Phase 5 Windows Whole-Computer Live Processing | Windows 10/11 hardware virtual-endpoint + crash/reboot/device-change recovery | **disabled / gated** | Remains hard-disabled until all Windows route, recovery, and device-change checks pass on hardware. |
 
 ---
 
-## 4. Known Limitations & Remaining Acceptance Criteria Before Phase 5
+## 7. Files Changed in This Revision
 
-1. **Flutter / Dart SDK Verification Pending (`P14-06`):** Run `cd app && flutter pub get && flutter analyze && flutter test` in a Flutter 3.x environment and verify widget rendering, live `NativeCallable.listener` FFI telemetry, and local JSON/WAV persistence on Windows/Linux.
-2. **Windows WASAPI Build & Device I/O Wiring (`P14-05`, `P14-07`):** Compile `native/platform/windows` with MSVC/Windows SDK, wire real WASAPI mic capture, playback rendering, and selected-output loopback capture streams into `se_audio_engine_process_block()`, and verify xruns, device hot-unplug, and sleep/wake recovery.
-3. **Phase 5 Gate Remains Closed:** Whole-computer Windows live processing (`LiveRouteMode.windowsWholeComputerGated` / `se_win_is_phase5_virtual_route_enabled()`) MUST remain disabled until all 7 Phase 0 Windows verification items (licensing, install, crash recovery, device unplug/switch, reboot/sleep restore, immediate bypass, and end-to-end acoustic latency) pass on Windows 10/11 hardware.
+- `native/engine/tests/test_phases_1_to_4.cpp` — Added `test_phase2_leveler_room_noise_vs_gate()` (`-48 dBFS` vs `-50 dBFS` & `-44 dBFS`, `-55 dBFS` vs `-50 dBFS`) and `test_phase2_combined_eq_comp_limiter_ac_chain()` (EQ + leveler + compressor + limiter simultaneously on stereo AC multi-tone + transients).
+- `app/lib/domain/models/platform_capabilities.dart` — Separated built-in test-signal DSP component availability from pending live platform audio streams (`roomAnalyzerMic`, `liveMicBalancing`, `liveOutputRendering`, `wavRecordingMic`, `loopbackCaptureOnly`), marked all Flutter Web audio features unavailable, and removed any `dart:io` dependency.
+- `app/lib/domain/models/sound_profile.dart` & `app/lib/domain/services/schema_migrator.dart` — Added `eqBandCount`/`currentSchemaVersion` constants and flat legacy JSON key migration.
+- `app/lib/infrastructure/audio/{web_unavailable_audio_engine.dart,audio_engine_factory_stub.dart,audio_engine_factory_native.dart,audio_engine_factory.dart}` — Added conditional `dart.library.ffi` factory so Flutter Web never imports `dart:ffi`.
+- `app/lib/infrastructure/storage/{app_store.dart,memory_web_store.dart,store_factory_stub.dart,store_factory_io.dart,store_factory.dart,local_json_store.dart}` — Added conditional `dart.library.io` factory so Flutter Web never imports `dart:io`.
+- `app/lib/application/{room_analyzer_controller.dart,live_balance_controller.dart,recording_controller.dart}`, `app/lib/presentation/{room_analyzer/room_analyzer_screen.dart,live_balance/live_balance_screen.dart,recordings/recordings_screen.dart}`, `app/lib/main.dart`, and `app/test/room_analyzer_and_recording_test.dart` — Wired conditional factories, fixed cross-file model alignment, disabled unwired/unavailable platform controls with honest reasons, and added Web/pending-stream unit tests.
+- `docs/PHASES_1_TO_4_REPORT.md` — Updated with strict verification taxonomy, component vs. end-to-end separation, `-48 dBFS` noise-gate analysis, pending full limiter invariant, and per-target atomic lock-free status table.

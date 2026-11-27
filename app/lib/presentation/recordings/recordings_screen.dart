@@ -2,7 +2,6 @@ import 'package:flutter/material.dart';
 
 import '../../application/live_balance_controller.dart';
 import '../../application/recording_controller.dart';
-import '../../domain/models/audio_device.dart';
 import '../../domain/models/recording_models.dart';
 import '../theme/app_theme.dart';
 
@@ -25,8 +24,10 @@ class RecordingsScreen extends StatelessWidget {
       animation: Listenable.merge([recordingController, liveController]),
       builder: (context, _) {
         final meters = liveController.meters;
+        final caps = liveController.capabilities;
         final isRec = recordingController.isRecording;
         final isPaused = recordingController.isPaused;
+        final canRecordCurrentRoute = caps.wavRecordingTestSignal.supported;
 
         return ListView(
           padding: const EdgeInsets.all(20),
@@ -37,10 +38,22 @@ class RecordingsScreen extends StatelessWidget {
             ),
             const SizedBox(height: 4),
             const Text(
-              'All recordings stay 100% local. Windows selected-output loopback is capture/record-only (not system-wide live processing).',
+              'All recordings stay 100% local. Live mic and Windows selected-output loopback stream wiring are pending real-device integration; Windows loopback is capture/record-only (not system-wide live processing).',
               style: TextStyle(fontSize: 13, color: AppTheme.textSecondary),
             ),
             const SizedBox(height: 14),
+
+            if (!canRecordCurrentRoute)
+              Container(
+                margin: const EdgeInsets.only(bottom: 12),
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: AppTheme.accentAmber.withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: AppTheme.accentAmber),
+                ),
+                child: Text(caps.wavRecordingTestSignal.reason),
+              ),
 
             if (recordingController.errorMessage != null)
               Container(
@@ -73,11 +86,11 @@ class RecordingsScreen extends StatelessWidget {
                         SegmentedButton<RecordingTrackSelection>(
                           segments: const [
                             ButtonSegment(
-                              value: RecordingTrackSelection.rawOnly,
+                              value: RecordingTrackSelection.raw,
                               label: Text('Raw Only'),
                             ),
                             ButtonSegment(
-                              value: RecordingTrackSelection.processedOnly,
+                              value: RecordingTrackSelection.processed,
                               label: Text('Processed Only'),
                             ),
                             ButtonSegment(
@@ -86,7 +99,7 @@ class RecordingsScreen extends StatelessWidget {
                             ),
                           ],
                           selected: {recordingController.trackSelection},
-                          onSelectionChanged: isRec
+                          onSelectionChanged: (isRec || !canRecordCurrentRoute)
                               ? null
                               : (s) => recordingController.setTrackSelection(s.first),
                         ),
@@ -102,7 +115,7 @@ class RecordingsScreen extends StatelessWidget {
                             ),
                           ],
                           selected: {recordingController.sampleFormat},
-                          onSelectionChanged: isRec
+                          onSelectionChanged: (isRec || !canRecordCurrentRoute)
                               ? null
                               : (s) => recordingController.setSampleFormat(s.first),
                         ),
@@ -116,14 +129,16 @@ class RecordingsScreen extends StatelessWidget {
                             style: FilledButton.styleFrom(backgroundColor: AppTheme.accentRed),
                             icon: const Icon(Icons.fiber_manual_record),
                             label: const Text('Start Recording'),
-                            onPressed: () {
-                              recordingController.startRecording(
-                                routeMode: liveController.routeMode,
-                                sourceDeviceName: liveController.selectedInput?.name ?? 'Built-in Test Signal',
-                                outputDeviceName: liveController.selectedOutput?.name ?? 'Default Output',
-                                activeProfile: liveController.workingProfile,
-                              );
-                            },
+                            onPressed: !canRecordCurrentRoute
+                                ? null
+                                : () {
+                                    recordingController.startRecording(
+                                      routeMode: liveController.routeMode,
+                                      sourceDeviceName: liveController.selectedInput?.name ?? 'Built-in Test Signal',
+                                      outputDeviceName: liveController.selectedOutput?.name ?? 'None',
+                                      activeProfile: liveController.workingProfile,
+                                    );
+                                  },
                           )
                         else ...[
                           OutlinedButton.icon(
@@ -194,18 +209,18 @@ class RecordingsScreen extends StatelessWidget {
                   margin: const EdgeInsets.only(bottom: 10),
                   child: ListTile(
                     leading: Icon(
-                      rec.hadDropouts ? Icons.warning_amber : Icons.audio_file_outlined,
-                      color: rec.hadDropouts ? AppTheme.accentAmber : AppTheme.accentTeal,
+                      rec.health.hasIssues ? Icons.warning_amber : Icons.audio_file_outlined,
+                      color: rec.health.hasIssues ? AppTheme.accentAmber : AppTheme.accentTeal,
                     ),
                     title: Text(rec.baseFilename, style: const TextStyle(fontFamily: 'monospace', fontSize: 13)),
                     subtitle: Text(
-                      'Route: ${rec.routeMode.label}  |  Profile: ${rec.profileName}  |  '
-                      '${rec.sampleRateHz} Hz / ${rec.bitsPerSample}-bit  |  '
-                      '${rec.durationSec.toStringAsFixed(2)} s  |  Dropped: ${rec.droppedFrames}',
+                      'Route: ${rec.routeMode}  |  Profile: ${rec.profileName}  |  '
+                      '${rec.sampleRateHz} Hz / ${rec.bitDepth}-bit  |  '
+                      '${rec.durationSeconds.toStringAsFixed(2)} s  |  Dropped: ${rec.health.droppedFrames}',
                       style: const TextStyle(fontSize: 12, color: AppTheme.textSecondary),
                     ),
                     trailing: Chip(
-                      label: Text(rec.trackSelection.label, style: const TextStyle(fontSize: 11)),
+                      label: Text(rec.trackSelection, style: const TextStyle(fontSize: 11)),
                       visualDensity: VisualDensity.compact,
                     ),
                   ),

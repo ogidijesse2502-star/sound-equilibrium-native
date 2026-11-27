@@ -203,6 +203,177 @@ void test_phase2_dynamics_and_ab() {
             << " dBFS vs dry_matched=" << dry_matched_m.output_rms_dbfs << " dBFS\n";
 }
 
+/*
+ * Phase 2 Explicit Verification Case:
+ * Room noise at -48 dBFS vs configured noise_gate_floor_dbfs = -50 dBFS.
+ * Demonstrates quantitatively that:
+ *   1) At -50 dBFS gate floor, -48 dBFS room noise IS treated as active (gate_active=0)
+ *      and the leveler WILL boost it up to +max_boost_db (+6.0 dB in Balanced preset).
+ *   2) Raising noise_gate_floor_dbfs to -44 dBFS (above the -48 dBFS noise floor) keeps
+ *      the gate closed (gate_active=1) and holds leveler gain at 0.0 dB (no boost).
+ *   3) Quieter -55 dBFS room noise stays gated (gate_active=1, 0.0 dB boost) at -50 dBFS floor.
+ */
+void test_phase2_leveler_room_noise_vs_gate() {
+  constexpr uint32_t kSr = 48000u;
+
+  auto run_noise_case = [&](float noise_rms_dbfs, float gate_floor_dbfs) -> SeMeterFrame {
+    SeAudioEngine* eng = se_audio_engine_create(kSr, 2, 128);
+    assert(eng != nullptr);
+
+    SeDspConfig cfg{};
+    se_dsp_default_config(&cfg);
+    cfg.headroom_trim_db = 0.0f;
+    cfg.output_trim_db = 0.0f;
+    cfg.eq_enabled = 0u;
+    cfg.leveler_enabled = 1u;
+    cfg.balance_strength = 0.45f; /* Balanced preset */
+    cfg.max_boost_db = 6.0f;
+    cfg.max_cut_db = 12.0f;
+    cfg.noise_gate_floor_dbfs = gate_floor_dbfs;
+    cfg.comp_enabled = 0u;
+    cfg.limiter_enabled = 1u;
+    assert(se_audio_engine_apply_config(eng, &cfg) == SE_OK);
+
+    /* Deterministic broadband PRNG noise calibrated to exact target RMS */
+    const float target_rms = std::pow(10.0f, noise_rms_dbfs / 20.0f);
+    std::vector<float> in(256), out(256);
+    uint32_t rng = 0x12345678u;
+    auto next_unit_rms = [&]() -> float {
+      /* xorshift32 uniform in [-1, 1] has RMS = 1/sqrt(3); scale by sqrt(3) for unit RMS */
+      rng ^= rng << 13;
+      rng ^= rng >> 17;
+      rng ^= rng << 5;
+      const float u = (static_cast<float>(rng) / 2147483647.5f) - 1.0f;
+      return u * 1.7320508f;
+    };
+
+    /* Run 3.0 seconds (1125 blocks of 128 frames @ 48 kHz) so slow tracker & release settle */
+    for (int blk = 0; blk < 1125; ++blk) {
+      for (uint32_t f = 0; f < 128; ++f) {
+        const float s = target_rms * next_unit_rms();
+        in[f * 2 + 0] = s;
+        in[f * 2 + 1] = s;
+      }
+      se_audio_engine_process_block(eng, in.data(), out.data(), 128);
+    }
+
+    SeMeterFrame mf{};
+    assert(se_audio_engine_read_meters(eng, &mf) == SE_OK);
+    se_audio_engine_destroy(eng);
+    return mf;
+  };
+
+  /* Case A: -48 dBFS room noise vs -50 dBFS gate floor -> ACTIVE and BOOSTED up to +6.0 dB */
+  const SeMeterFrame case_a = run_noise_case(-48.0f, -50.0f);
+  assert(case_a.gate_active == 0u);
+  assert(case_a.leveler_gain_db > 5.5f && case_a.leveler_gain_db <= 6.05f);
+
+  /* Case B: -48 dBFS room noise vs -44 dBFS gate floor -> GATED and NOT boosted */
+  const SeMeterFrame case_b = run_noise_case(-48.0f, -44.0f);
+  assert(case_b.gate_active == 1u);
+  assert(std::fabs(case_b.leveler_gain_db) < 0.05f);
+
+  /* Case C: -55 dBFS room noise vs -50 dBFS gate floor -> GATED and NOT boosted */
+  const SeMeterFrame case_c = run_noise_case(-55.0f, -50.0f);
+  assert(case_c.gate_active == 1u);
+  assert(std::fabs(case_c.leveler_gain_db) < 0.05f);
+
+  std::cout << "[PASS] phase2_leveler_room_noise_vs_gate: "
+            << "(-48dBFS @ -50dBFS floor => gate_active=" << case_a.gate_active
+            << ", leveler_gain=" << case_a.leveler_gain_db << " dB [ACTIVE/BOOSTED]); "
+            << "(-48dBFS @ -44dBFS floor => gate_active=" << case_b.gate_active
+            << ", leveler_gain=" << case_b.leveler_gain_db << " dB [GATED]); "
+            << "(-55dBFS @ -50dBFS floor => gate_active=" << case_c.gate_active
+            << ", leveler_gain=" << case_c.leveler_gain_db << " dB [GATED])\n";
+}
+
+/*
+ * Phase 2 Combined AC DSP Chain Test (Linux x86_64 unit test — sample-peak limiter):
+ * Enables 10-band EQ (+12 dB at 1 kHz and 4 kHz), Adaptive Leveler, Soft-Knee Compressor,
+ * and Post-Gain Safety Limiter (-1.0 dBFS) simultaneously on stereo AC multi-tone + transient
+ * audio, verifying EQ overshoot, active compressor GR, active limiter GR, stereo image
+ * preservation, and sample-peak ceiling adherence on every sample.
+ */
+void test_phase2_combined_eq_comp_limiter_ac_chain() {
+  constexpr uint32_t kSr = 48000u;
+  SeAudioEngine* eng = se_audio_engine_create(kSr, 2, 128);
+  assert(eng != nullptr);
+
+  SeDspConfig cfg{};
+  se_dsp_default_config(&cfg);
+  cfg.headroom_trim_db = 0.0f;
+  cfg.output_trim_db = 6.0f; /* Attempted positive post-limiter trim -> MUST clamp to 0.0 dB */
+  cfg.eq_enabled = 1u;
+  cfg.eq_band_gains_db[5] = 12.0f; /* 1 kHz +12 dB */
+  cfg.eq_band_gains_db[7] = 12.0f; /* 4 kHz +12 dB */
+  cfg.leveler_enabled = 1u;
+  cfg.balance_strength = 0.70f;
+  cfg.max_boost_db = 9.0f;
+  cfg.max_cut_db = 12.0f;
+  cfg.comp_enabled = 1u;
+  cfg.comp_threshold_dbfs = -18.0f;
+  cfg.comp_ratio = 4.0f;
+  cfg.comp_knee_db = 6.0f;
+  cfg.comp_attack_ms = 5.0f;
+  cfg.comp_release_ms = 80.0f;
+  cfg.limiter_enabled = 1u;
+  cfg.limiter_ceiling_dbfs = -1.0f;
+  cfg.limiter_release_ms = 50.0f;
+  assert(se_audio_engine_apply_config(eng, &cfg) == SE_OK);
+
+  const float ceil_lin = std::pow(10.0f, -1.0f / 20.0f);
+  std::vector<float> in(256), out(256);
+  double ph1 = 0.0, ph4 = 0.0;
+  const double inc1 = (2.0 * kPi * 1000.0) / static_cast<double>(kSr);
+  const double inc4 = (2.0 * kPi * 4000.0) / static_cast<double>(kSr);
+
+  bool saw_post_eq_over_zero = false;
+  float worst_comp_gr = 0.0f;
+  float worst_lim_gr = 0.0f;
+  float max_out_abs = 0.0f;
+
+  for (int blk = 0; blk < 200; ++blk) {
+    /* Quiet-to-loud transient step at blk == 80 so leveler boosts first, then EQ+burst hits comp+limiter */
+    const float amp = (blk < 80) ? 0.02f : 0.45f;
+    for (uint32_t f = 0; f < 128; ++f) {
+      const float wave = amp * (0.6f * static_cast<float>(std::sin(ph1)) +
+                                0.4f * static_cast<float>(std::sin(ph4)));
+      ph1 += inc1;
+      ph4 += inc4;
+      in[f * 2 + 0] = wave;         /* L = 2 * R */
+      in[f * 2 + 1] = 0.5f * wave;
+    }
+    se_audio_engine_process_block(eng, in.data(), out.data(), 128);
+
+    for (uint32_t f = 0; f < 128; ++f) {
+      const float al = std::fabs(out[f * 2 + 0]);
+      const float ar = std::fabs(out[f * 2 + 1]);
+      max_out_abs = std::max(max_out_abs, std::max(al, ar));
+      assert(al <= ceil_lin + 1e-4f);
+      assert(ar <= ceil_lin + 1e-4f);
+      if (ar > 1e-3f) {
+        assert(std::fabs((out[f * 2 + 0] / out[f * 2 + 1]) - 2.0f) < 1e-3f);
+      }
+    }
+
+    SeMeterFrame mf{};
+    assert(se_audio_engine_read_meters(eng, &mf) == SE_OK);
+    if (mf.post_eq_over_zero != 0u) saw_post_eq_over_zero = true;
+    worst_comp_gr = std::min(worst_comp_gr, mf.compressor_gr_db);
+    worst_lim_gr = std::min(worst_lim_gr, mf.limiter_gr_db);
+  }
+
+  assert(saw_post_eq_over_zero);
+  assert(worst_comp_gr < -3.0f);
+  assert(worst_lim_gr < -0.5f);
+
+  se_audio_engine_destroy(eng);
+  std::cout << "[PASS] phase2_combined_eq_comp_limiter_ac_chain: post_eq_over_zero=1, "
+            << "worst_comp_gr=" << worst_comp_gr << " dB, worst_lim_gr=" << worst_lim_gr
+            << " dB, max_out_abs=" << max_out_abs << " (ceiling=" << ceil_lin
+            << "), stereo 2:1 ratio preserved\n";
+}
+
 /* Phase 3: Six Factory Profiles & Atomic Live Switching */
 void test_phase3_factory_profiles() {
   SeAudioEngine* eng = se_audio_engine_create(48000, 2, 128);
@@ -334,6 +505,8 @@ int main() {
   test_phase1_room_analyzer_fft();
   test_phase2_eq_matches_curve();
   test_phase2_dynamics_and_ab();
+  test_phase2_leveler_room_noise_vs_gate();
+  test_phase2_combined_eq_comp_limiter_ac_chain();
   test_phase3_factory_profiles();
   test_phase4_recording_and_concurrency();
   std::cout << "ALL PHASES 1-4 NATIVE ENGINE TESTS PASSED\n";
