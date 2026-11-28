@@ -53,15 +53,21 @@ make clean && make test && make tsan && make asan && make clean
 
 ## 4. Windows Verification Script & Remaining Manual Hardware Checks (`pending`)
 
-Run on a Windows 10/11 (x64) host with Visual Studio 2022 + Windows SDK + Flutter SDK:
+Run from the repository root on a Windows 10/11 (x64) host with Visual Studio 2022 + Windows SDK + Flutter SDK:
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\verify_windows_phases_1_to_4.ps1
-# Optional: pass -StageDllForRunner to copy se_audio_engine.dll beside sound_equilibrium.exe
 ```
-The script logs every command's stdout/stderr and exit code into `verification_logs/windows_<timestamp>/` (`summary.md` + `summary.json`), marks missing-prerequisite steps `PENDING` (never `PASSED`), and outputs three separate manual hardware checklists (all **`pending`** until executed on physical Windows audio devices):
-1. **Manual Check A (`HW-A`, pending):** 30-minute two-device clock-drift soak (separate physical input & output devices; record enumerated devices, `IAudioClient3` periods, start/15m/30m `ringFillFrames / ringCapacityFrames`, `driftAppliedPpm`, overruns, underruns, bypass/A-B behavior, audible artifacts, and unchanged Windows default devices).
-2. **Manual Check B (`HW-B`, pending):** Microphone unplug/reconnect during active paired WAV recording (verify bounded recovery `<= 3`, zero deadlock, writer-thread WAV finalization containing all committed frames with valid headers and `"interruptedReason": "audio_device_disconnected"`, plus clean reconnect/restart).
-3. **Manual Check C (`HW-C`, pending):** Separate selected-output WASAPI loopback capture-only verification (`AUDCLNT_STREAMFLAGS_LOOPBACK`; verify zero render/replay path, zero echo/doubled playback, clean recording across audio + silent gap, `"routeMode": "loopback_capture_only"`, and unchanged Windows defaults).
+Or, if invoked from `Downloads` (or another directory outside the repository), pass `-RepoRoot <actual repository path>`:
+```powershell
+powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\Downloads\verify_windows_phases_1_to_4.ps1" -RepoRoot C:\path\to\sound_equilibrium
+```
+- **Pre-flight root validation:** Verifies the resolved root contains both `native/platform/windows/CMakeLists.txt` and `app/pubspec.yaml` before creating any logs or running builds (exits `2` with no files created if invalid).
+- **Exit-code contract:** `0` = all required automated checks executed and passed (does NOT include manual hardware checks); `1` = an executed automated check or requested DLL staging step failed; `2` = blocked by missing prerequisites, wrong host OS, or invalid repo root.
+- **Safe opt-in DLL staging (disabled by default):** Pass `-StageDllForRunner` (with `-ExistingDllAction Refuse|BackupAndOverwrite|Overwrite`, defaulting to `Refuse`). Staging runs only after native build, `se_native_tests.exe`, and `flutter build windows --release` all pass, and records its status in `summary.md` / `summary.json`.
+- **Logging & separate manual hardware checklists:** Captures exact stdout/stderr and exit code for every command in `verification_logs/windows_<timestamp>/` (`summary.md` + `summary.json`), marks missing-prerequisite steps `PENDING`, and separates automated results from three manual physical-device checks (all **`pending`** until executed on physical Windows audio devices):
+  1. **Manual Check A (`HW-A`, pending):** 30-minute two-device clock-drift soak (separate physical input & output devices; record enumerated devices, `IAudioClient3` periods, start/15m/30m `ringFillFrames / ringCapacityFrames` relative to the stream's runtime `ring_target_frames` inside the `16,384`-frame ring, steady-state `driftAppliedPpm` against the `±500 ppm` controller clamp, overruns, underruns, bypass/A-B behavior, audible artifacts, and unchanged Windows default devices).
+  2. **Manual Check B (`HW-B`, pending):** Microphone unplug/reconnect during active paired WAV recording (verify bounded recovery `<= 3`, zero deadlock, writer-thread WAV finalization containing all committed frames with valid headers and `"interruptedReason": "audio_device_disconnected"`, plus clean reconnect/restart).
+  3. **Manual Check C (`HW-C`, pending):** Separate selected-output WASAPI loopback capture-only verification (`AUDCLNT_STREAMFLAGS_LOOPBACK`; verify zero render/replay path, zero echo/doubled playback, clean recording across audio + silent gap, `"routeMode": "loopback_capture_only"`, and unchanged Windows defaults).
 
 ---
 
