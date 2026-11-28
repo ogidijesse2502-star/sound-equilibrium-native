@@ -274,7 +274,7 @@ SE_API int32_t se_profile_get_factory_preset(uint32_t factory_id, SeDspConfig* o
       out_cfg->balance_strength = 0.60f;
       out_cfg->max_boost_db = 8.0f;
       out_cfg->max_cut_db = 14.0f;
-      out_cfg->noise_gate_floor_dbfs = -48.0f;
+      out_cfg->noise_gate_floor_dbfs = -45.0f; /* Suppresses steady room/mic noise below -45 dBFS (incl. -48 dBFS) */
       out_cfg->comp_threshold_dbfs = -20.0f;
       out_cfg->comp_ratio = 3.0f;
       out_cfg->comp_attack_ms = 10.0f;

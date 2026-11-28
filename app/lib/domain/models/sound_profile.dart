@@ -329,7 +329,7 @@ class SoundProfile {
       balanceStrength: 0.60,
       maxBoostDb: 8.0,
       maxCutDb: 14.0,
-      noiseGateFloorDbfs: -48.0,
+      noiseGateFloorDbfs: -45.0,
       compThresholdDbfs: -20.0,
       compRatio: 3.0,
       compAttackMs: 10.0,

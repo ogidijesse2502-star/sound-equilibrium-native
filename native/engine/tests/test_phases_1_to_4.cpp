@@ -278,13 +278,45 @@ void test_phase2_leveler_room_noise_vs_gate() {
   assert(case_c.gate_active == 1u);
   assert(std::fabs(case_c.leveler_gain_db) < 0.05f);
 
+  /* Case D: Actual Speech / Podcast factory preset (-45 dBFS gate floor) vs -48 dBFS room noise -> GATED */
+  SeDspConfig speech_cfg{};
+  assert(se_profile_get_factory_preset(SE_PROFILE_SPEECH_PODCAST, &speech_cfg) == SE_OK);
+  assert(speech_cfg.noise_gate_floor_dbfs == -45.0f);
+  SeAudioEngine* speech_eng = se_audio_engine_create(kSr, 2, 128);
+  assert(speech_eng != nullptr);
+  assert(se_audio_engine_apply_config(speech_eng, &speech_cfg) == SE_OK);
+  {
+    const float target_rms = std::pow(10.0f, -48.0f / 20.0f);
+    std::vector<float> in(256), out(256);
+    uint32_t rng = 0x12345678u;
+    for (int blk = 0; blk < 1125; ++blk) {
+      for (uint32_t f = 0; f < 128; ++f) {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        const float u = (static_cast<float>(rng) / 2147483647.5f) - 1.0f;
+        const float s = target_rms * u * 1.7320508f;
+        in[f * 2 + 0] = s;
+        in[f * 2 + 1] = s;
+      }
+      se_audio_engine_process_block(speech_eng, in.data(), out.data(), 128);
+    }
+  }
+  SeMeterFrame case_d{};
+  assert(se_audio_engine_read_meters(speech_eng, &case_d) == SE_OK);
+  se_audio_engine_destroy(speech_eng);
+  assert(case_d.gate_active == 1u);
+  assert(std::fabs(case_d.leveler_gain_db) < 0.05f);
+
   std::cout << "[PASS] phase2_leveler_room_noise_vs_gate: "
             << "(-48dBFS @ -50dBFS floor => gate_active=" << case_a.gate_active
             << ", leveler_gain=" << case_a.leveler_gain_db << " dB [ACTIVE/BOOSTED]); "
             << "(-48dBFS @ -44dBFS floor => gate_active=" << case_b.gate_active
             << ", leveler_gain=" << case_b.leveler_gain_db << " dB [GATED]); "
             << "(-55dBFS @ -50dBFS floor => gate_active=" << case_c.gate_active
-            << ", leveler_gain=" << case_c.leveler_gain_db << " dB [GATED])\n";
+            << ", leveler_gain=" << case_c.leveler_gain_db << " dB [GATED]); "
+            << "(Speech/Podcast preset @ -45dBFS floor vs -48dBFS noise => gate_active="
+            << case_d.gate_active << ", leveler_gain=" << case_d.leveler_gain_db << " dB [GATED])\n";
 }
 
 /*

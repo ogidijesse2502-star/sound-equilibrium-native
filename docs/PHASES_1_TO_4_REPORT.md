@@ -43,16 +43,17 @@ Reproducible Linux `x86_64` log (`test_phase2_leveler_room_noise_vs_gate`):
 [PASS] phase2_leveler_room_noise_vs_gate:
   (-48dBFS @ -50dBFS floor => gate_active=0, leveler_gain=5.99502 dB [ACTIVE/BOOSTED]);
   (-48dBFS @ -44dBFS floor => gate_active=1, leveler_gain=0 dB [GATED]);
-  (-55dBFS @ -50dBFS floor => gate_active=1, leveler_gain=0 dB [GATED])
+  (-55dBFS @ -50dBFS floor => gate_active=1, leveler_gain=0 dB [GATED]);
+  (Speech/Podcast preset @ -45dBFS floor vs -48dBFS noise => gate_active=1, leveler_gain=0 dB [GATED])
 ```
 
 ### B. Per-Profile Adaptive Leveler & Dynamics Policy (Synchronized in C++ & Flutter)
-A single `-18.0 dBFS` relative RMS target should **not** impose identical leveling on every listening use case — especially music with intentional quiet intros/outros and wide macro-dynamics. Each read-only factory profile therefore defines its own explicit dynamics behavior:
+A single `-18.0 dBFS` relative RMS target should **not** impose identical leveling on every listening use case — especially music with intentional quiet intros/outros and wide macro-dynamics. Each read-only factory profile therefore defines its own explicit dynamics behavior (note: the gate opens whenever `fast_db >= noise_gate_floor_dbfs`, so a given floor suppresses steady noise **below** that threshold; noise **at or above** the floor is treated as active):
 
 | Factory Profile | Leveler Default | Strength / Max Boost / Max Cut | Gate Floor | Compressor | Limiter Ceiling | Rationale |
 |---|---|---|---|---|---|---|
-| **Balanced** | **ON** | `0.45` / `+6.0` / `12.0 dB` | `-50 dBFS` | `2.0:1 @ -18 dBFS` | `-1.0 dBFS` | Moderate general-purpose leveling across mixed desktop audio. |
-| **Speech / Podcast** | **ON** | `0.60` / `+8.0` / `14.0 dB` | `-48 dBFS` | `3.0:1 @ -20 dBFS` | `-1.0 dBFS` | Lifts quiet voices; slightly higher `-48 dBFS` gate floor reduces desk/room hiss pickup. |
+| **Balanced** | **ON** | `0.45` / `+6.0` / `12.0 dB` | `-50 dBFS` | `2.0:1 @ -18 dBFS` | `-1.0 dBFS` | Moderate general-purpose leveling; suppresses steady noise below `-50 dBFS`. |
+| **Speech / Podcast** | **ON** | `0.60` / `+8.0` / `14.0 dB` | `-45 dBFS` | `3.0:1 @ -20 dBFS` | `-1.0 dBFS` | Lifts quiet voices while suppressing steady room/mic noise **below `-45 dBFS`** (verified on Linux `x86_64` against `-48 dBFS` noise with `0.0 dB` boost; noise at or above `-45 dBFS` still opens the gate). |
 | **Music / Natural** | **OFF by default** | `0.00` / `0.0` / `0.0 dB` | `-56 dBFS` | `1.5:1 @ -14 dBFS` | `-1.0 dBFS` | **Preserves musical macro-dynamics & quiet passages**; avoids pulling up intros/room tone toward `-18 dBFS`. Users can manually opt in to `Gentle` leveling live (which enables the leveler and flags unsaved changes for saving as a Custom profile). |
 | **Movie / Dialogue** | **ON** | `0.55` / `+7.0` / `16.0 dB` | `-50 dBFS` | `3.2:1 @ -22 dBFS` | `-1.0 dBFS` | Keeps dialogue intelligible while clamping loud sound effects/explosions. |
 | **Gaming / Clarity** | **ON** | `0.50` / `+6.0` / `14.0 dB` | `-50 dBFS` | `2.5:1 @ -19 dBFS` | `-1.0 dBFS` | Preserves subtle positional cues/comms while taming harsh peaks. |
