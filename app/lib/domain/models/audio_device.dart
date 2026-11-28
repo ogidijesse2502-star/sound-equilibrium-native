@@ -45,7 +45,11 @@ class StreamHealthStats {
     this.droppedCaptureFrames = 0,
     this.queueUnderruns = 0,
     this.underrunFrames = 0,
+    this.ringFillFrames = 0,
+    this.ringTargetFrames = 0,
+    this.ringCapacityFrames = 0,
     this.recoveryAttempts = 0,
+    this.driftAppliedPpm = 0.0,
     this.lastHresult = 0,
   });
 
@@ -60,7 +64,11 @@ class StreamHealthStats {
   final int droppedCaptureFrames;
   final int queueUnderruns;
   final int underrunFrames;
+  final int ringFillFrames;
+  final int ringTargetFrames;
+  final int ringCapacityFrames;
   final int recoveryAttempts;
+  final double driftAppliedPpm;
   final int lastHresult;
 
   bool get hasQueueIssues => queueOverruns > 0 || droppedCaptureFrames > 0 || queueUnderruns > 0;

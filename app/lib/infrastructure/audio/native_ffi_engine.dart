@@ -485,7 +485,11 @@ class NativeFfiAudioEngine implements AudioEngineGateway {
         droppedCaptureFrames: s.droppedCaptureFrames,
         queueUnderruns: s.queueUnderruns,
         underrunFrames: s.underrunFrames,
+        ringFillFrames: s.ringFillFrames,
+        ringTargetFrames: s.ringTargetFrames,
+        ringCapacityFrames: s.ringCapacityFrames,
         recoveryAttempts: s.recoveryAttempts,
+        driftAppliedPpm: s.driftAppliedPpm,
         lastHresult: s.lastHresult,
       );
     } finally {

@@ -115,17 +115,29 @@ class _RoomAnalyzerScreenState extends State<RoomAnalyzerScreen> {
                   children: [
                     SizedBox(
                       width: 340,
-                      child: DropdownButtonFormField<AudioDevice>(
-                        initialValue: ctrl.selectedInput,
+                      child: InputDecorator(
                         decoration: const InputDecoration(
                           labelText: 'Capture Microphone / Source',
                           border: OutlineInputBorder(),
                           isDense: true,
+                          contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 6),
                         ),
-                        items: ctrl.inputDevices
-                            .map((d) => DropdownMenuItem(value: d, child: Text(d.name)))
-                            .toList(),
-                        onChanged: isRunning ? null : ctrl.selectInput,
+                        child: DropdownButtonHideUnderline(
+                          child: DropdownButton<AudioDevice>(
+                            isExpanded: true,
+                            isDense: true,
+                            value: ctrl.inputDevices.contains(ctrl.selectedInput)
+                                ? ctrl.selectedInput
+                                : null,
+                            items: ctrl.inputDevices
+                                .map((d) => DropdownMenuItem(
+                                      value: d,
+                                      child: Text(d.name, overflow: TextOverflow.ellipsis),
+                                    ))
+                                .toList(),
+                            onChanged: isRunning ? null : ctrl.selectInput,
+                          ),
+                        ),
                       ),
                     ),
                     FilledButton.icon(

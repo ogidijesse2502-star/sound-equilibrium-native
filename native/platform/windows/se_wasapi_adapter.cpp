@@ -18,6 +18,7 @@
 #include "se_stream_bridge.hpp"
 
 #include <windows.h>
+#include <initguid.h>
 #include <audioclient.h>
 #include <avrt.h>
 #include <functiondiscoverykeys_devpkey.h>
@@ -305,9 +306,28 @@ HRESULT run_single_wasapi_epoch(WasapiSession* s) {
     }
   }
 
+  /* Resolve actual endpoint IDs so default-device removals are also caught by IMMNotificationClient */
+  std::wstring watch_in_id = s->input_id;
+  {
+    LPWSTR raw_cap_id = nullptr;
+    if (SUCCEEDED(cap_dev->GetId(&raw_cap_id)) && raw_cap_id) {
+      watch_in_id = raw_cap_id;
+      CoTaskMemFree(raw_cap_id);
+    }
+  }
+  std::wstring watch_out_id;
+  if (do_render && ren_dev) {
+    watch_out_id = s->output_id;
+    LPWSTR raw_ren_id = nullptr;
+    if (SUCCEEDED(ren_dev->GetId(&raw_ren_id)) && raw_ren_id) {
+      watch_out_id = raw_ren_id;
+      CoTaskMemFree(raw_ren_id);
+    }
+  }
+
   /* Register non-RT device watcher */
   DeviceChangeWatcher* watcher =
-      new DeviceChangeWatcher(s->input_id, do_render ? s->output_id : std::wstring(),
+      new DeviceChangeWatcher(std::move(watch_in_id), std::move(watch_out_id),
                               s->device_lost_flag);
   enumerator->RegisterEndpointNotificationCallback(watcher);
 
@@ -407,30 +427,56 @@ HRESULT run_single_wasapi_epoch(WasapiSession* s) {
       : 0.0f;
   se_audio_engine_set_reported_latency_ms(s->engine, cap_ms + ren_ms + bridge_ms);
 
-  /* Pre-allocate all RT scratch buffers BEFORE starting streams (zero allocations in RT loops) */
+  /* Pre-allocate ALL RT scratch buffers BEFORE starting streams (ZERO allocations in RT threads) */
   constexpr uint32_t kMaxScratchFrames = 8192u;
-  std::vector<float> cap_stereo_buf(kMaxScratchFrames * 2u, 0.0f);
+  constexpr uint32_t kMaxCapSubChunkFrames = 1024u;
+  constexpr uint32_t kMaxPacketsPerWake = 16u;
+  std::vector<float> cap_stereo_buf(kMaxCapSubChunkFrames * 2u, 0.0f);
   std::vector<float> cap_resampled_buf(kMaxScratchFrames * 2u, 0.0f);
   std::vector<float> dsp_out_buf(kMaxScratchFrames * 2u, 0.0f);
+  std::vector<float> ren_resamp_buf(do_render ? (kMaxScratchFrames * 2u) : 0u, 0.0f);
 
   se::StereoLinearResampler cap_resampler;
   cap_resampler.configure(cap_mix->nSamplesPerSec, s->engine_sample_rate_hz);
 
   std::atomic<int32_t> rt_error{S_OK};
   std::atomic<uint32_t> epoch_done{0u};
+  std::atomic<uint32_t> render_primed{0u};
   std::thread render_thread;
   std::thread drift_control_thread;
 
   if (do_render) {
-    /* Non-RT 20 ms drift controller loop: reads lock-free ring fill, publishes atomic ratio */
-    drift_control_thread = std::thread([s, &epoch_done, &rt_error]() {
+    /*
+     * Non-RT ~20 ms drift controller loop:
+     * - Waits until render startup priming completes so startup fill ramp does not
+     *   bias the integral state.
+     * - Measures actual steady_clock dt (accurate even under Windows 15.6 ms timer ticks).
+     * - Reads lock-free ring occupancy and publishes bounded (+/-500 ppm) effective_ratio
+     *   to the RT render thread without ever calling COM/IAudioClock in RT callbacks.
+     */
+    drift_control_thread = std::thread([s, &epoch_done, &rt_error, &render_primed]() {
+      auto last_tick = std::chrono::steady_clock::now();
+      bool started_tracking = false;
       while (epoch_done.load(std::memory_order_acquire) == 0u &&
              s->stop_requested.load(std::memory_order_acquire) == 0u &&
              s->device_lost_flag.load(std::memory_order_acquire) == 0u &&
              rt_error.load(std::memory_order_acquire) == S_OK) {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        const auto now = std::chrono::steady_clock::now();
+        if (render_primed.load(std::memory_order_acquire) == 0u) {
+          last_tick = now;
+          continue;
+        }
+        if (!started_tracking) {
+          last_tick = now;
+          started_tracking = true;
+          continue;
+        }
+        const double dt_sec =
+            std::chrono::duration<double>(now - last_tick).count();
+        last_tick = now;
         const uint32_t fill = s->bridge_ring.available_frames();
-        (void)s->drift_controller.update_from_occupancy(fill, 0.020);
+        (void)s->drift_controller.update_from_occupancy(fill, dt_sec);
       }
     });
 
@@ -442,16 +488,20 @@ HRESULT run_single_wasapi_epoch(WasapiSession* s) {
     }
 
     const uint32_t ren_ch = ren_mix->nChannels;
+    const uint32_t ren_block_align = ren_mix->nBlockAlign;
 
-    render_thread = std::thread([&, ren_ch, target_fill_frames]() {
-      DWORD task_idx = 0;
-      HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task_idx);
+    render_thread = std::thread([&, ren_ch, ren_block_align, target_fill_frames]() {
+      /* Initialize COM MTA once BEFORE raising MMCSS RT priority (zero COM setup in RT loop) */
+      HRESULT ren_co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+      const bool ren_need_uninit = SUCCEEDED(ren_co);
 
-      std::vector<float> resamp_buf(kMaxScratchFrames * 2u, 0.0f);
       se::StereoPullResampler ren_resampler;
       ren_resampler.reset();
       bool primed = false;
       uint32_t prime_waits = 0u;
+
+      DWORD task_idx = 0;
+      HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task_idx);
 
       while (s->stop_requested.load(std::memory_order_acquire) == 0u &&
              s->device_lost_flag.load(std::memory_order_acquire) == 0u &&
@@ -484,9 +534,10 @@ HRESULT run_single_wasapi_epoch(WasapiSession* s) {
         if (!primed) {
           if (s->bridge_ring.available_frames() >= target_fill_frames || prime_waits >= 10u) {
             primed = true;
+            render_primed.store(1u, std::memory_order_release);
           } else {
             ++prime_waits;
-            std::memset(dst_bytes, 0, static_cast<size_t>(to_write) * ren_mix->nBlockAlign);
+            std::memset(dst_bytes, 0, static_cast<size_t>(to_write) * ren_block_align);
             rhr = ren_writer->ReleaseBuffer(to_write, AUDCLNT_BUFFERFLAGS_SILENT);
             if (FAILED(rhr)) {
               rt_error.store(static_cast<int32_t>(rhr), std::memory_order_release);
@@ -498,17 +549,17 @@ HRESULT run_single_wasapi_epoch(WasapiSession* s) {
 
         /*
          * Lock-free pull-based resampling driven by bounded (+/-500 ppm) effective_ratio
-         * published from the non-RT drift controller. Zero discarded frames and zero
-         * blocking device API calls in the RT render thread.
+         * published from the non-RT drift controller. Zero allocations, zero discarded frames,
+         * and zero blocking device API calls in the RT render loop.
          */
         const double ratio = s->drift_controller.effective_ratio();
         const uint32_t produced =
-            ren_resampler.pull_from_ring(s->bridge_ring, ratio, resamp_buf.data(), to_write);
+            ren_resampler.pull_from_ring(s->bridge_ring, ratio, ren_resamp_buf.data(), to_write);
         if (produced < to_write) {
           se_audio_engine_report_xrun(s->engine);
         }
 
-        se::convert_from_stereo_float32(resamp_buf.data(), to_write, ren_ch, ren_fmt, dst_bytes);
+        se::convert_from_stereo_float32(ren_resamp_buf.data(), to_write, ren_ch, ren_fmt, dst_bytes);
         rhr = ren_writer->ReleaseBuffer(to_write, 0);
         if (FAILED(rhr)) {
           rt_error.store(static_cast<int32_t>(rhr), std::memory_order_release);
@@ -517,6 +568,7 @@ HRESULT run_single_wasapi_epoch(WasapiSession* s) {
       }
 
       if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
+      if (ren_need_uninit) CoUninitialize();
     });
   }
 
@@ -527,6 +579,9 @@ HRESULT run_single_wasapi_epoch(WasapiSession* s) {
 
   if (SUCCEEDED(hr)) {
     s->state.store(SE_WIN_STATE_RUNNING, std::memory_order_release);
+
+    const uint32_t cap_ch = cap_mix->nChannels;
+    const uint32_t cap_block_align = cap_mix->nBlockAlign;
 
     DWORD cap_task_idx = 0;
     HANDLE cap_mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &cap_task_idx);
@@ -548,7 +603,13 @@ HRESULT run_single_wasapi_epoch(WasapiSession* s) {
         break;
       }
 
-      while (packet_frames > 0u) {
+      /* Strictly bounded packet drain per wake (zero unbounded retry loops in RT) */
+      uint32_t packets_drained = 0u;
+      while (packet_frames > 0u &&
+             packets_drained < kMaxPacketsPerWake &&
+             s->stop_requested.load(std::memory_order_acquire) == 0u &&
+             s->device_lost_flag.load(std::memory_order_acquire) == 0u) {
+        ++packets_drained;
         BYTE* data = nullptr;
         UINT32 frames = 0;
         DWORD flags = 0;
@@ -562,34 +623,41 @@ HRESULT run_single_wasapi_epoch(WasapiSession* s) {
           se_audio_engine_report_xrun(s->engine);
         }
 
-        const uint32_t chunk = std::min<uint32_t>(frames, kMaxScratchFrames);
-        if ((flags & AUDCLNT_BUFFERFLAGS_SILENT) || data == nullptr) {
-          std::memset(cap_stereo_buf.data(), 0, static_cast<size_t>(chunk) * 2u * sizeof(float));
-        } else {
-          se::convert_to_stereo_float32(data, chunk, cap_mix->nChannels, cap_fmt,
-                                        cap_stereo_buf.data());
+        const bool is_silent = ((flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0) || (data == nullptr);
+
+        /* Slice large packets into <= kMaxCapSubChunkFrames chunks (zero truncation on upsampling) */
+        uint32_t offset = 0u;
+        while (offset < frames) {
+          const uint32_t sub = std::min<uint32_t>(frames - offset, kMaxCapSubChunkFrames);
+          if (is_silent) {
+            std::memset(cap_stereo_buf.data(), 0, static_cast<size_t>(sub) * 2u * sizeof(float));
+          } else {
+            const BYTE* sub_ptr = data + static_cast<size_t>(offset) * cap_block_align;
+            se::convert_to_stereo_float32(sub_ptr, sub, cap_ch, cap_fmt, cap_stereo_buf.data());
+          }
+
+          const float* eng_in = cap_stereo_buf.data();
+          uint32_t eng_frames = sub;
+          if (!cap_resampler.is_passthrough()) {
+            eng_frames = cap_resampler.process(cap_stereo_buf.data(), sub,
+                                               cap_resampled_buf.data(), kMaxScratchFrames);
+            eng_in = cap_resampled_buf.data();
+          }
+
+          if (eng_frames > 0u) {
+            se_audio_engine_process_block(s->engine, eng_in, dsp_out_buf.data(), eng_frames);
+            if (do_render) {
+              const uint32_t dropped =
+                  s->bridge_ring.push_interleaved(dsp_out_buf.data(), eng_frames);
+              if (dropped > 0u) {
+                se_audio_engine_report_xrun(s->engine);
+              }
+            }
+          }
+          offset += sub;
         }
 
         cap_reader->ReleaseBuffer(frames);
-
-        const float* eng_in = cap_stereo_buf.data();
-        uint32_t eng_frames = chunk;
-        if (!cap_resampler.is_passthrough()) {
-          eng_frames = cap_resampler.process(cap_stereo_buf.data(), chunk,
-                                             cap_resampled_buf.data(), kMaxScratchFrames);
-          eng_in = cap_resampled_buf.data();
-        }
-
-        if (eng_frames > 0u) {
-          se_audio_engine_process_block(s->engine, eng_in, dsp_out_buf.data(), eng_frames);
-          if (do_render) {
-            const uint32_t dropped =
-                s->bridge_ring.push_interleaved(dsp_out_buf.data(), eng_frames);
-            if (dropped > 0u) {
-              se_audio_engine_report_xrun(s->engine);
-            }
-          }
-        }
 
         chr = cap_reader->GetNextPacketSize(&packet_frames);
         if (FAILED(chr)) {

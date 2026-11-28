@@ -65,6 +65,13 @@ class MeterPanel extends StatelessWidget {
                     label: 'Underruns: ${streamHealth.queueUnderruns}',
                     color: streamHealth.queueUnderruns > 0 ? AppTheme.accentAmber : AppTheme.textSecondary,
                   ),
+                  if (streamHealth.ringCapacityFrames > 0 && streamHealth.ringTargetFrames > 0)
+                    _Badge(
+                      label:
+                          'Ring: ${streamHealth.ringFillFrames}/${streamHealth.ringCapacityFrames} '
+                          '(Drift: ${streamHealth.driftAppliedPpm >= 0 ? '+' : ''}${streamHealth.driftAppliedPpm.toStringAsFixed(1)} ppm)',
+                      color: AppTheme.accentBlue,
+                    ),
                 ],
                 _Badge(
                   label: 'DSP: ${meters.callbackLastUs.toStringAsFixed(1)} µs',

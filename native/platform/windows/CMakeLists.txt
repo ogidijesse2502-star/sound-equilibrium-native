@@ -24,10 +24,36 @@ target_compile_definitions(se_audio_engine PRIVATE
   _UNICODE
   NOMINMAX
   WIN32_LEAN_AND_MEAN
+  _CRT_SECURE_NO_WARNINGS
+)
+
+target_compile_options(se_audio_engine PRIVATE
+  $<$<CXX_COMPILER_ID:MSVC>:/W4>
 )
 
 target_link_libraries(se_audio_engine PRIVATE
   ole32
+  uuid
+  propsys
   avrt
   mmdevapi
+)
+
+# Optional Windows native engine verification binary (portable DSP/FFT/drift/WAV tests)
+add_executable(se_native_tests
+  ../../engine/tests/test_phases_1_to_4.cpp
+)
+
+target_include_directories(se_native_tests PRIVATE
+  ../../engine/include
+  ../../engine/src
+)
+
+target_compile_definitions(se_native_tests PRIVATE
+  NOMINMAX
+  _CRT_SECURE_NO_WARNINGS
+)
+
+target_link_libraries(se_native_tests PRIVATE
+  se_audio_engine
 )

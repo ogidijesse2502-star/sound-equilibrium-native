@@ -25,6 +25,8 @@ class RecordingHealth {
     this.queueOverflows = 0,
     this.inputClipped = false,
     this.outputClipped = false,
+    this.writeError = false,
+    this.partialFilePreserved = false,
     this.interruptedReason,
   });
 
@@ -32,6 +34,8 @@ class RecordingHealth {
   final int queueOverflows;
   final bool inputClipped;
   final bool outputClipped;
+  final bool writeError;
+  final bool partialFilePreserved;
   final String? interruptedReason;
 
   bool get hasIssues =>
@@ -39,6 +43,7 @@ class RecordingHealth {
       queueOverflows > 0 ||
       inputClipped ||
       outputClipped ||
+      writeError ||
       (interruptedReason != null && interruptedReason!.isNotEmpty);
 
   factory RecordingHealth.fromJson(Map<String, dynamic> json) {
@@ -47,6 +52,8 @@ class RecordingHealth {
       queueOverflows: (json['queueOverflows'] as num?)?.toInt() ?? 0,
       inputClipped: json['inputClipped'] as bool? ?? false,
       outputClipped: json['outputClipped'] as bool? ?? false,
+      writeError: json['writeError'] as bool? ?? false,
+      partialFilePreserved: json['partialFilePreserved'] as bool? ?? false,
       interruptedReason: json['interruptedReason'] as String?,
     );
   }

@@ -151,47 +151,71 @@ class LiveBalanceScreen extends StatelessWidget {
                           if (controller.routeMode == LiveRouteMode.micMonitor)
                             SizedBox(
                               width: 300,
-                              child: DropdownButtonFormField<AudioDevice?>(
-                                initialValue: controller.selectedInput,
+                              child: InputDecorator(
                                 decoration: const InputDecoration(
                                   labelText: 'Input Microphone / Line-In',
                                   border: OutlineInputBorder(),
                                   isDense: true,
+                                  contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 6),
                                 ),
-                                items: controller.inputDevices
-                                    .map((d) => DropdownMenuItem<AudioDevice?>(
-                                          value: d,
-                                          child: Text('${d.name}${d.isDefault ? " (Default)" : ""}'),
-                                        ))
-                                    .toList(),
-                                onChanged: controller.isRunning ? null : controller.selectInput,
+                                child: DropdownButtonHideUnderline(
+                                  child: DropdownButton<AudioDevice?>(
+                                    isExpanded: true,
+                                    isDense: true,
+                                    value: controller.inputDevices.contains(controller.selectedInput)
+                                        ? controller.selectedInput
+                                        : null,
+                                    items: controller.inputDevices
+                                        .map((d) => DropdownMenuItem<AudioDevice?>(
+                                              value: d,
+                                              child: Text(
+                                                '${d.name}${d.isDefault ? " (Default)" : ""}',
+                                                overflow: TextOverflow.ellipsis,
+                                              ),
+                                            ))
+                                        .toList(),
+                                    onChanged: controller.isRunning ? null : controller.selectInput,
+                                  ),
+                                ),
                               ),
                             ),
                           SizedBox(
                             width: 320,
-                            child: DropdownButtonFormField<AudioDevice?>(
-                              initialValue: controller.selectedOutput,
+                            child: InputDecorator(
                               decoration: InputDecoration(
                                 labelText: controller.routeMode == LiveRouteMode.loopbackCaptureOnly
                                     ? 'Output Endpoint to Capture (Loopback Record Only)'
                                     : 'Physical Output (Optional Playback — Never Changes OS Default)',
                                 border: const OutlineInputBorder(),
                                 isDense: true,
+                                contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
                               ),
-                              items: [
-                                if (controller.routeMode == LiveRouteMode.micMonitor)
-                                  const DropdownMenuItem<AudioDevice?>(
-                                    value: null,
-                                    child: Text('None (Capture / Meter / Record Only)'),
-                                  ),
-                                ...controller.outputDevices.map(
-                                  (d) => DropdownMenuItem<AudioDevice?>(
-                                    value: d,
-                                    child: Text('${d.name}${d.isDefault ? " (Default)" : ""}'),
-                                  ),
+                              child: DropdownButtonHideUnderline(
+                                child: DropdownButton<AudioDevice?>(
+                                  isExpanded: true,
+                                  isDense: true,
+                                  value: controller.outputDevices.contains(controller.selectedOutput)
+                                      ? controller.selectedOutput
+                                      : null,
+                                  items: [
+                                    if (controller.routeMode == LiveRouteMode.micMonitor)
+                                      const DropdownMenuItem<AudioDevice?>(
+                                        value: null,
+                                        child: Text('None (Capture / Meter / Record Only)'),
+                                      ),
+                                    ...controller.outputDevices.map(
+                                      (d) => DropdownMenuItem<AudioDevice?>(
+                                        value: d,
+                                        child: Text(
+                                          '${d.name}${d.isDefault ? " (Default)" : ""}',
+                                          overflow: TextOverflow.ellipsis,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                  onChanged: controller.isRunning ? null : controller.selectOutput,
                                 ),
-                              ],
-                              onChanged: controller.isRunning ? null : controller.selectOutput,
+                              ),
                             ),
                           ),
                           OutlinedButton.icon(

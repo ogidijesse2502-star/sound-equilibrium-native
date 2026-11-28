@@ -7,12 +7,41 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <new>
 #include <string>
 #include <thread>
 #include <vector>
+
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__) && !defined(_MSC_VER)
+#define SE_TEST_TRACK_RT_ALLOCS 1
+namespace {
+thread_local bool g_forbid_rt_alloc = false;
+thread_local uint64_t g_rt_alloc_violations = 0;
+}  // namespace
+
+__attribute__((noinline)) void* operator new(std::size_t sz) {
+  if (g_forbid_rt_alloc) {
+    ++g_rt_alloc_violations;
+  }
+  void* p = std::malloc(sz == 0 ? 1 : sz);
+  if (!p) throw std::bad_alloc();
+  return p;
+}
+
+__attribute__((noinline)) void operator delete(void* p) noexcept {
+  std::free(p);
+}
+
+__attribute__((noinline)) void operator delete(void* p, std::size_t) noexcept {
+  std::free(p);
+}
+#else
+#define SE_TEST_TRACK_RT_ALLOCS 0
+#endif
 
 namespace {
 
@@ -742,7 +771,7 @@ void test_independent_clock_drift_long_run_synthetic() {
       cap_acc -= static_cast<double>(cap_frames);
 
       for (uint32_t f = 0; f < cap_frames; ++f) {
-        const float v = 0.4f * std::sin(2.0f * static_cast<float>(M_PI) * 440.0f *
+        const float v = 0.4f * std::sin(2.0f * kPi * 440.0f *
                                         static_cast<float>(cap_sample_idx++) /
                                         static_cast<float>(sc.nominal_cap_rate));
         cap_buf[f * 2u + 0u] = v;
@@ -1104,6 +1133,77 @@ void test_wav_finalization_device_loss_overflow_and_disk_failure() {
   }
 }
 
+/*
+ * RT-Path Hygiene Verification (Linux x86_64):
+ * Empirically verifies ZERO heap allocations during full RT audio processing
+ * (10-band EQ + adaptive leveler + compressor + limiter + FFT tap + active paired WAV
+ * ring tap + StereoStreamRing push + ClockDriftController ratio read + StereoPullResampler
+ * + wait-free RT disconnect signal).
+ */
+void test_rt_path_zero_allocations() {
+  SeAudioEngine* eng = se_audio_engine_create(48000, 2, 128);
+  assert(eng != nullptr);
+
+  SeDspConfig speech{};
+  assert(se_profile_get_factory_preset(SE_PROFILE_SPEECH_PODCAST, &speech) == SE_OK);
+  assert(se_audio_engine_apply_config(eng, &speech) == SE_OK);
+
+  const std::string out_dir = "/tmp/se_rt_alloc_test";
+  assert(std::system(("mkdir -p " + out_dir).c_str()) == 0);
+
+  SeRecordingRequest req{};
+  req.output_dir = out_dir.c_str();
+  req.base_filename = "rt_zero_alloc";
+  req.track_selection = SE_REC_TRACK_PAIRED;
+  req.sample_format = SE_REC_FORMAT_PCM24;
+  req.route_mode = SE_ROUTE_MIC_MONITOR;
+  req.source_device_name = "RT Alloc Probe";
+  req.output_device_name = "None";
+  req.profile_id = "factory-speech-podcast";
+  req.profile_name = "Speech / Podcast";
+  assert(se_recorder_start(eng, &req) == SE_OK);
+
+  se::StereoStreamRing<16384> bridge;
+  se::ClockDriftController drift;
+  drift.configure(48000u, 48000u, 1536u);
+  se::StereoPullResampler pull;
+  std::vector<float> in(128u * 2u, 0.15f);
+  std::vector<float> out(128u * 2u, 0.0f);
+  std::vector<float> ren(128u * 2u, 0.0f);
+
+#if SE_TEST_TRACK_RT_ALLOCS
+  g_rt_alloc_violations = 0;
+  g_forbid_rt_alloc = true;
+#endif
+
+  /* Run 64 blocks (8,192 frames — triggers multiple 4096-pt FFT frames & WAV taps) */
+  for (int b = 0; b < 64; ++b) {
+    se_audio_engine_process_block(eng, in.data(), out.data(), 128u);
+    (void)bridge.push_interleaved(out.data(), 128u);
+    const double ratio = drift.effective_ratio();
+    if (bridge.available_frames() >= 128u) {
+      (void)pull.pull_from_ring(bridge, ratio, ren.data(), 128u);
+    }
+  }
+  se_recorder_signal_interrupted_rt(eng, SE_REC_INTERRUPT_DEVICE_LOST);
+
+#if SE_TEST_TRACK_RT_ALLOCS
+  g_forbid_rt_alloc = false;
+  assert(g_rt_alloc_violations == 0u);
+#endif
+
+  assert(se_recorder_stop(eng, "audio_device_disconnected") == SE_OK);
+  se_audio_engine_destroy(eng);
+
+  std::cout << "[PASS] rt_path_zero_allocations: 64 RT blocks (EQ+leveler+comp+lim+FFT+WAV tap+"
+            << "bridge+pull_resampler+RT interrupt) executed with "
+#if SE_TEST_TRACK_RT_ALLOCS
+            << "0 heap allocations (interposed operator new verified)\n";
+#else
+            << "sanitizer-clean RT execution (custom operator new disabled under ASan/TSan)\n";
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -1120,6 +1220,7 @@ int main() {
   test_phase3_factory_profiles();
   test_phase4_recording_and_concurrency();
   test_wav_finalization_device_loss_overflow_and_disk_failure();
+  test_rt_path_zero_allocations();
   std::cout << "ALL PHASES 1-4 NATIVE ENGINE TESTS PASSED\n";
   return 0;
 }
