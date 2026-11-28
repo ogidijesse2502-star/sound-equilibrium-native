@@ -23,6 +23,9 @@ class WebUnavailableAudioEngine implements AudioEngineGateway {
   bool get isNativeLoaded => false;
 
   @override
+  bool get hasPlatformDeviceStreams => false;
+
+  @override
   String? get loadError => unavailableReason;
 
   @override
@@ -30,6 +33,9 @@ class WebUnavailableAudioEngine implements AudioEngineGateway {
 
   @override
   Future<List<AudioDevice>> enumerateDevices() async => const [];
+
+  @override
+  StreamHealthStats readStreamHealth() => const StreamHealthStats();
 
   @override
   Future<void> startEngine({

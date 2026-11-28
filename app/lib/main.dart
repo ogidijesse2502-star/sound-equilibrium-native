@@ -21,7 +21,9 @@ Future<void> main() async {
   await store.ensureDirectories();
 
   final engine = createPlatformAudioEngine();
-  final capabilities = PlatformCapabilities.forCurrentPlatform();
+  final capabilities = PlatformCapabilities.forCurrentPlatform(
+    hasNativeWindowsWasapiStreams: engine.hasPlatformDeviceStreams,
+  );
 
   final roomAnalyzerController = RoomAnalyzerController(engine: engine, store: store);
   final liveBalanceController = LiveBalanceController(

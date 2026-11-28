@@ -1,4 +1,5 @@
 #include "se_audio_engine.h"
+#include "se_stream_bridge.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -278,45 +279,186 @@ void test_phase2_leveler_room_noise_vs_gate() {
   assert(case_c.gate_active == 1u);
   assert(std::fabs(case_c.leveler_gain_db) < 0.05f);
 
-  /* Case D: Actual Speech / Podcast factory preset (-45 dBFS gate floor) vs -48 dBFS room noise -> GATED */
-  SeDspConfig speech_cfg{};
-  assert(se_profile_get_factory_preset(SE_PROFILE_SPEECH_PODCAST, &speech_cfg) == SE_OK);
-  assert(speech_cfg.noise_gate_floor_dbfs == -45.0f);
-  SeAudioEngine* speech_eng = se_audio_engine_create(kSr, 2, 128);
-  assert(speech_eng != nullptr);
-  assert(se_audio_engine_apply_config(speech_eng, &speech_cfg) == SE_OK);
-  {
-    const float target_rms = std::pow(10.0f, -48.0f / 20.0f);
+  /* Case D: Actual Speech / Podcast factory preset (-45 dBFS gate floor) trade-off matrix:
+   *   D1) Steady room noise at -48 dBFS (below -45 dBFS floor) -> GATED (0 dB boost)
+   *   D2) Steady room noise at -43 dBFS (above -45 dBFS floor) -> ACTIVE & BOOSTED up to +8 dB
+   *       (proves level-only gate cannot separate speech from noise above the floor)
+   *   D3) Quiet speech-like modulated voice at -49 dBFS (below -45 dBFS floor) -> GATED (0 dB boost)
+   *       (proves level-only gate also suppresses/holds speech below its floor)
+   *   D4) Soft audible speech at -36 dBFS (above -45 dBFS floor) -> ACTIVE & BOOSTED
+   */
+  auto run_speech_preset_case = [&](float rms_dbfs, bool speech_like_tone) -> SeMeterFrame {
+    SeDspConfig speech_cfg{};
+    assert(se_profile_get_factory_preset(SE_PROFILE_SPEECH_PODCAST, &speech_cfg) == SE_OK);
+    assert(speech_cfg.noise_gate_floor_dbfs == -45.0f);
+    SeAudioEngine* speech_eng = se_audio_engine_create(kSr, 2, 128);
+    assert(speech_eng != nullptr);
+    assert(se_audio_engine_apply_config(speech_eng, &speech_cfg) == SE_OK);
+
+    const float target_rms = std::pow(10.0f, rms_dbfs / 20.0f);
     std::vector<float> in(256), out(256);
     uint32_t rng = 0x12345678u;
+    double ph1 = 0.0, ph2 = 0.0;
+    const double inc1 = (2.0 * kPi * 220.0) / static_cast<double>(kSr);
+    const double inc2 = (2.0 * kPi * 1200.0) / static_cast<double>(kSr);
     for (int blk = 0; blk < 1125; ++blk) {
       for (uint32_t f = 0; f < 128; ++f) {
-        rng ^= rng << 13;
-        rng ^= rng >> 17;
-        rng ^= rng << 5;
-        const float u = (static_cast<float>(rng) / 2147483647.5f) - 1.0f;
-        const float s = target_rms * u * 1.7320508f;
+        float s = 0.0f;
+        if (speech_like_tone) {
+          /* Unit-RMS dual-formant vocal proxy (0.707*sqrt(2) scaled) */
+          const float v = 0.70710678f * static_cast<float>(std::sin(ph1)) +
+                          0.70710678f * static_cast<float>(std::sin(ph2));
+          ph1 += inc1;
+          ph2 += inc2;
+          s = target_rms * (v * 1.41421356f);
+        } else {
+          rng ^= rng << 13;
+          rng ^= rng >> 17;
+          rng ^= rng << 5;
+          const float u = (static_cast<float>(rng) / 2147483647.5f) - 1.0f;
+          s = target_rms * u * 1.7320508f;
+        }
         in[f * 2 + 0] = s;
         in[f * 2 + 1] = s;
       }
       se_audio_engine_process_block(speech_eng, in.data(), out.data(), 128);
     }
-  }
-  SeMeterFrame case_d{};
-  assert(se_audio_engine_read_meters(speech_eng, &case_d) == SE_OK);
-  se_audio_engine_destroy(speech_eng);
-  assert(case_d.gate_active == 1u);
-  assert(std::fabs(case_d.leveler_gain_db) < 0.05f);
+
+    SeMeterFrame mf{};
+    assert(se_audio_engine_read_meters(speech_eng, &mf) == SE_OK);
+    se_audio_engine_destroy(speech_eng);
+    return mf;
+  };
+
+  const SeMeterFrame case_d1 = run_speech_preset_case(-48.0f, false); /* Noise below -45 -> GATED */
+  assert(case_d1.gate_active == 1u);
+  assert(std::fabs(case_d1.leveler_gain_db) < 0.05f);
+
+  const SeMeterFrame case_d2 = run_speech_preset_case(-43.0f, false); /* Noise above -45 -> ACTIVE/BOOSTED */
+  assert(case_d2.gate_active == 0u);
+  assert(case_d2.leveler_gain_db > 7.5f && case_d2.leveler_gain_db <= 8.05f);
+
+  const SeMeterFrame case_d3 = run_speech_preset_case(-49.0f, true);  /* Quiet speech below -45 -> GATED */
+  assert(case_d3.gate_active == 1u);
+  assert(std::fabs(case_d3.leveler_gain_db) < 0.05f);
+
+  const SeMeterFrame case_d4 = run_speech_preset_case(-36.0f, true);  /* Soft speech above -45 -> ACTIVE/BOOSTED */
+  assert(case_d4.gate_active == 0u);
+  assert(case_d4.leveler_gain_db > 5.0f && case_d4.leveler_gain_db <= 8.05f);
 
   std::cout << "[PASS] phase2_leveler_room_noise_vs_gate: "
-            << "(-48dBFS @ -50dBFS floor => gate_active=" << case_a.gate_active
-            << ", leveler_gain=" << case_a.leveler_gain_db << " dB [ACTIVE/BOOSTED]); "
-            << "(-48dBFS @ -44dBFS floor => gate_active=" << case_b.gate_active
-            << ", leveler_gain=" << case_b.leveler_gain_db << " dB [GATED]); "
-            << "(-55dBFS @ -50dBFS floor => gate_active=" << case_c.gate_active
-            << ", leveler_gain=" << case_c.leveler_gain_db << " dB [GATED]); "
-            << "(Speech/Podcast preset @ -45dBFS floor vs -48dBFS noise => gate_active="
-            << case_d.gate_active << ", leveler_gain=" << case_d.leveler_gain_db << " dB [GATED])\n";
+            << "(-48dBFS noise @ -50 floor => gate=" << case_a.gate_active << ", gain=" << case_a.leveler_gain_db << " dB); "
+            << "(-48dBFS noise @ -44 floor => gate=" << case_b.gate_active << ", gain=" << case_b.leveler_gain_db << " dB); "
+            << "(-55dBFS noise @ -50 floor => gate=" << case_c.gate_active << ", gain=" << case_c.leveler_gain_db << " dB); "
+            << "Speech(-45 floor): [noise -48 => gate=" << case_d1.gate_active << ", gain=" << case_d1.leveler_gain_db
+            << " dB; noise -43 => gate=" << case_d2.gate_active << ", gain=" << case_d2.leveler_gain_db
+            << " dB; quiet speech -49 => gate=" << case_d3.gate_active << ", gain=" << case_d3.leveler_gain_db
+            << " dB; soft speech -36 => gate=" << case_d4.gate_active << ", gain=" << case_d4.leveler_gain_db << " dB]\n";
+}
+
+/*
+ * Portable Stream Bridge Tests (exercised on Linux x86_64; shared by Windows WASAPI adapter):
+ *  1) Sample-format conversion (Float32, PCM16, PCM24 packed, PCM32, mono->stereo, 6-ch zero-fill)
+ *  2) Continuous stereo linear resampler (44.1 kHz -> 48 kHz pitch preservation via FFT)
+ *  3) Lock-free StereoStreamRing overrun/underrun accounting & concurrent capture->DSP->render stress
+ */
+void test_stream_bridge_formats_resampler_and_ring() {
+  /* 1. Format conversion round-trips */
+  const float ref_stereo[4] = {0.5f, -0.25f, -0.75f, 0.125f}; /* 2 stereo frames */
+  float back_stereo[4] = {};
+
+  for (se::SampleFormat fmt : {se::SampleFormat::kFloat32, se::SampleFormat::kPcm16,
+                               se::SampleFormat::kPcm24Packed, se::SampleFormat::kPcm32}) {
+    std::vector<uint8_t> raw(2 * 6 * 4, 0xAA); /* 6-ch surround buffer */
+    se::convert_from_stereo_float32(ref_stereo, 2, 6, fmt, raw.data());
+    se::convert_to_stereo_float32(raw.data(), 2, 6, fmt, back_stereo);
+    for (int i = 0; i < 4; ++i) {
+      assert(std::fabs(back_stereo[i] - ref_stereo[i]) < 1e-3f);
+    }
+  }
+
+  /* Mono PCM16 mic -> stereo L==R */
+  const int16_t mono_pcm16[2] = {16384, -8192};
+  se::convert_to_stereo_float32(reinterpret_cast<const uint8_t*>(mono_pcm16), 2, 1,
+                                se::SampleFormat::kPcm16, back_stereo);
+  assert(std::fabs(back_stereo[0] - 0.5f) < 1e-3f && back_stereo[0] == back_stereo[1]);
+  assert(std::fabs(back_stereo[2] + 0.25f) < 1e-3f && back_stereo[2] == back_stereo[3]);
+
+  /* 2. Resampler 44,100 Hz -> 48,000 Hz preserves 1 kHz tone frequency cleanly */
+  se::StereoLinearResampler resamp;
+  resamp.configure(44100u, 48000u);
+  std::vector<float> in_44k(8192 * 2), out_48k(10000 * 2);
+  for (uint32_t f = 0; f < 8192u; ++f) {
+    const float s = 0.5f * std::sin(2.0f * kPi * 1000.0f * static_cast<float>(f) / 44100.0f);
+    in_44k[f * 2 + 0] = s;
+    in_44k[f * 2 + 1] = s;
+  }
+  uint32_t total_out = 0;
+  for (uint32_t off = 0; off < 8192u; off += 256u) {
+    total_out += resamp.process(in_44k.data() + off * 2u, 256u,
+                                out_48k.data() + total_out * 2u,
+                                10000u - total_out);
+  }
+  assert(total_out > 4500u);
+  std::vector<float> mono_48k(4096u);
+  for (uint32_t i = 0; i < 4096u; ++i) mono_48k[i] = out_48k[(i + 256u) * 2u];
+  SeSpectrumSnapshot snap{};
+  assert(se_analyzer_compute_spectrum(mono_48k.data(), 4096u, 48000u, &snap) == SE_OK);
+  assert(std::fabs(snap.peak_tonal_freq_hz - 1000.0f) < 15.0f);
+
+  /* 3. Ring overrun & underrun accounting */
+  se::StereoStreamRing<256> small_ring;
+  std::vector<float> dummy_in(300 * 2, 0.25f);
+  std::vector<float> dummy_out(300 * 2, 1.0f);
+  const uint32_t dropped = small_ring.push_interleaved(dummy_in.data(), 300u);
+  assert(dropped > 0u);
+  assert(small_ring.overrun_events() == 1u);
+  assert(small_ring.dropped_frames() == dropped);
+
+  const uint32_t popped = small_ring.pop_interleaved(dummy_out.data(), 300u);
+  assert(popped == 256u);
+  assert(small_ring.underrun_events() == 1u);
+  assert(small_ring.underrun_frames() == 44u);
+  for (uint32_t f = popped; f < 300u; ++f) {
+    assert(dummy_out[f * 2 + 0] == 0.0f && dummy_out[f * 2 + 1] == 0.0f);
+  }
+
+  /* 4. Concurrent capture->DSP->ring->render thread test (verifies race-freedom under TSan) */
+  SeAudioEngine* eng = se_audio_engine_create(48000u, 2u, 128u);
+  assert(eng != nullptr);
+  se::StereoStreamRing<4096> bridge;
+  std::atomic<bool> stop{false};
+  std::atomic<uint32_t> rendered_blocks{0u};
+
+  std::thread render_t([&]() {
+    std::vector<float> rbuf(128 * 2, 0.0f);
+    std::vector<uint8_t> pcm_out(128 * 2 * 2, 0);
+    while (!stop.load(std::memory_order_acquire)) {
+      if (bridge.available_frames() >= 128u) {
+        bridge.pop_interleaved(rbuf.data(), 128u);
+        se::convert_from_stereo_float32(rbuf.data(), 128u, 2u, se::SampleFormat::kPcm16, pcm_out.data());
+        rendered_blocks.fetch_add(1u, std::memory_order_relaxed);
+      } else {
+        std::this_thread::yield();
+      }
+    }
+  });
+
+  std::vector<float> cap_in(128 * 2, 0.1f), dsp_out(128 * 2, 0.0f);
+  for (int b = 0; b < 300; ++b) {
+    se_audio_engine_process_block(eng, cap_in.data(), dsp_out.data(), 128u);
+    bridge.push_interleaved(dsp_out.data(), 128u);
+    if (b % 20 == 0) std::this_thread::sleep_for(std::chrono::microseconds(200));
+  }
+  stop.store(true, std::memory_order_release);
+  render_t.join();
+  assert(rendered_blocks.load() > 0u);
+  se_audio_engine_destroy(eng);
+
+  std::cout << "[PASS] stream_bridge_formats_resampler_and_ring: PCM16/24/32/Float32 & mono/6ch OK, "
+            << "44.1k->48k 1kHz detected at " << snap.peak_tonal_freq_hz
+            << " Hz, overrun/underrun counters & TSan bridge OK (rendered_blocks="
+            << rendered_blocks.load() << ")\n";
 }
 
 /*
@@ -547,6 +689,7 @@ int main() {
   test_phase2_dynamics_and_ab();
   test_phase2_leveler_room_noise_vs_gate();
   test_phase2_combined_eq_comp_limiter_ac_chain();
+  test_stream_bridge_formats_resampler_and_ring();
   test_phase3_factory_profiles();
   test_phase4_recording_and_concurrency();
   std::cout << "ALL PHASES 1-4 NATIVE ENGINE TESTS PASSED\n";

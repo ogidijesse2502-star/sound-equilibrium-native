@@ -23,6 +23,18 @@ class LiveBalanceController extends ChangeNotifier {
        _selectedProfile = SoundProfile.factoryProfiles.first {
     _meterSub = engine.meterStream.listen((frame) {
       _meters = frame;
+      if (engine.hasPlatformDeviceStreams && _routeMode != LiveRouteMode.testSignal) {
+        _streamHealth = engine.readStreamHealth();
+        if (_streamHealth.state == NativeStreamState.deviceLost) {
+          _status = AudioRouteStatus.deviceDisconnected;
+          _statusMessage =
+              'Audio device disconnected (bounded recovery exhausted: ${_streamHealth.recoveryAttempts} attempts). Reconnect device and click Start Live Engine.';
+        } else if (_streamHealth.state == NativeStreamState.recovering) {
+          _status = AudioRouteStatus.recovering;
+          _statusMessage =
+              'Audio device interrupted — attempting bounded recovery (${_streamHealth.recoveryAttempts}/3)...';
+        }
+      }
       notifyListeners();
     });
   }
@@ -38,6 +50,7 @@ class LiveBalanceController extends ChangeNotifier {
   LiveRouteMode _routeMode = LiveRouteMode.testSignal;
   AudioRouteStatus _status = AudioRouteStatus.idle;
   String? _statusMessage;
+  StreamHealthStats _streamHealth = const StreamHealthStats();
 
   List<SoundProfile> _customProfiles = const [];
   SoundProfile _selectedProfile;
@@ -55,6 +68,9 @@ class LiveBalanceController extends ChangeNotifier {
   LiveRouteMode get routeMode => _routeMode;
   AudioRouteStatus get status => _status;
   String? get statusMessage => _statusMessage;
+  StreamHealthStats get streamHealth => _streamHealth;
+  bool get isSyntheticTestSignalActive =>
+      isRunning && _routeMode == LiveRouteMode.testSignal;
 
   List<SoundProfile> get factoryProfiles => SoundProfile.factoryProfiles;
   List<SoundProfile> get customProfiles => _customProfiles;
@@ -70,10 +86,19 @@ class LiveBalanceController extends ChangeNotifier {
 
   Future<void> initialize() async {
     _customProfiles = await store.loadCustomSoundProfiles();
-    _devices = await engine.enumerateDevices();
-    if (inputDevices.isNotEmpty) _selectedInput = inputDevices.first;
-    if (outputDevices.isNotEmpty) _selectedOutput = outputDevices.first;
+    await refreshDevices();
     _pushStateToNative();
+    notifyListeners();
+  }
+
+  Future<void> refreshDevices() async {
+    _devices = await engine.enumerateDevices();
+    if (_selectedInput == null || !inputDevices.any((d) => d.id == _selectedInput!.id)) {
+      _selectedInput = inputDevices.where((d) => d.isDefault).firstOrNull ?? inputDevices.firstOrNull;
+    }
+    if (_selectedOutput != null && !outputDevices.any((d) => d.id == _selectedOutput!.id)) {
+      _selectedOutput = null;
+    }
     notifyListeners();
   }
 

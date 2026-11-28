@@ -1,5 +1,5 @@
 CXX := g++
-CXXFLAGS := -std=c++17 -O2 -Wall -Wextra -Werror -pthread -Iinclude
+CXXFLAGS := -std=c++17 -O2 -Wall -Wextra -Werror -pthread -Iinclude -Isrc
 
 HEADERS := include/se_audio_engine.h \
            src/se_triple_buffer.hpp \
@@ -7,7 +7,8 @@ HEADERS := include/se_audio_engine.h \
            src/se_fft.hpp \
            src/se_biquad_eq.hpp \
            src/se_dynamics.hpp \
-           src/se_wav_recorder.hpp
+           src/se_wav_recorder.hpp \
+           src/se_stream_bridge.hpp
 
 .PHONY: all test tsan asan clean
 
@@ -24,12 +25,12 @@ test: all
 	python3 tests/test_ffi_phases_1_to_4.py
 
 tsan: src/se_audio_engine.cpp tests/test_phases_1_to_4.cpp $(HEADERS)
-	$(CXX) -std=c++17 -O1 -g -Wall -Wextra -Werror -pthread -fsanitize=thread -Iinclude \
+	$(CXX) -std=c++17 -O1 -g -Wall -Wextra -Werror -pthread -fsanitize=thread -Iinclude -Isrc \
 		src/se_audio_engine.cpp tests/test_phases_1_to_4.cpp -o test_phases_tsan
 	./test_phases_tsan
 
 asan: src/se_audio_engine.cpp tests/test_phases_1_to_4.cpp $(HEADERS)
-	$(CXX) -std=c++17 -O1 -g -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -Iinclude \
+	$(CXX) -std=c++17 -O1 -g -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -Iinclude -Isrc \
 		src/se_audio_engine.cpp tests/test_phases_1_to_4.cpp -o test_phases_asan
 	./test_phases_asan
 

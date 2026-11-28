@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../application/live_balance_controller.dart';
+import '../../domain/models/audio_device.dart';
 import '../../domain/models/live_engine_state.dart';
 import '../../domain/models/sound_profile.dart';
 import '../theme/app_theme.dart';
@@ -94,7 +95,7 @@ class LiveBalanceScreen extends StatelessWidget {
                         Tooltip(
                           message: caps.nativeTestSignalDsp.reason,
                           child: ChoiceChip(
-                            label: const Text('Built-in Test Signal (DSP Component)'),
+                            label: const Text('Built-in Synthetic Test Signal (NOT Live Device)'),
                             selected: controller.routeMode == LiveRouteMode.testSignal,
                             onSelected: caps.nativeTestSignalDsp.supported
                                 ? (_) => controller.setRouteMode(LiveRouteMode.testSignal)
@@ -104,7 +105,11 @@ class LiveBalanceScreen extends StatelessWidget {
                         Tooltip(
                           message: caps.liveMicBalancing.reason,
                           child: ChoiceChip(
-                            label: const Text('Mic / Line Input -> Live DSP (Pending Stream Wiring)'),
+                            label: Text(
+                              caps.liveMicBalancing.supported
+                                  ? 'Windows Mic / Line-In -> Live DSP'
+                                  : 'Mic / Line-In -> Live DSP (Unavailable / Pending Platform Stream)',
+                            ),
                             selected: controller.routeMode == LiveRouteMode.micMonitor,
                             onSelected: caps.liveMicBalancing.supported
                                 ? (_) => controller.setRouteMode(LiveRouteMode.micMonitor)
@@ -114,7 +119,11 @@ class LiveBalanceScreen extends StatelessWidget {
                         Tooltip(
                           message: caps.loopbackCaptureOnly.reason,
                           child: ChoiceChip(
-                            label: const Text('Windows Output Loopback (Capture/Record Only — Pending)'),
+                            label: Text(
+                              caps.loopbackCaptureOnly.supported
+                                  ? 'Windows Output Loopback (Capture & Record Only)'
+                                  : 'Windows Output Loopback (Capture/Record Only — Unavailable)',
+                            ),
                             selected: controller.routeMode == LiveRouteMode.loopbackCaptureOnly,
                             onSelected: caps.loopbackCaptureOnly.supported
                                 ? (_) => controller.setRouteMode(LiveRouteMode.loopbackCaptureOnly)
@@ -124,13 +133,75 @@ class LiveBalanceScreen extends StatelessWidget {
                         Tooltip(
                           message: caps.wholeComputerLiveProcessing.reason,
                           child: const ChoiceChip(
-                            label: Text('Whole-Computer Live Processing (Phase 5 — Gated)'),
+                            label: Text('Whole-Computer Live Processing (Phase 5 — Disabled / Gated)'),
                             selected: false,
                             onSelected: null,
                           ),
                         ),
                       ],
                     ),
+                    if (controller.routeMode == LiveRouteMode.micMonitor ||
+                        controller.routeMode == LiveRouteMode.loopbackCaptureOnly) ...[
+                      const SizedBox(height: 12),
+                      Wrap(
+                        spacing: 12,
+                        runSpacing: 10,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          if (controller.routeMode == LiveRouteMode.micMonitor)
+                            SizedBox(
+                              width: 300,
+                              child: DropdownButtonFormField<AudioDevice?>(
+                                initialValue: controller.selectedInput,
+                                decoration: const InputDecoration(
+                                  labelText: 'Input Microphone / Line-In',
+                                  border: OutlineInputBorder(),
+                                  isDense: true,
+                                ),
+                                items: controller.inputDevices
+                                    .map((d) => DropdownMenuItem<AudioDevice?>(
+                                          value: d,
+                                          child: Text('${d.name}${d.isDefault ? " (Default)" : ""}'),
+                                        ))
+                                    .toList(),
+                                onChanged: controller.isRunning ? null : controller.selectInput,
+                              ),
+                            ),
+                          SizedBox(
+                            width: 320,
+                            child: DropdownButtonFormField<AudioDevice?>(
+                              initialValue: controller.selectedOutput,
+                              decoration: InputDecoration(
+                                labelText: controller.routeMode == LiveRouteMode.loopbackCaptureOnly
+                                    ? 'Output Endpoint to Capture (Loopback Record Only)'
+                                    : 'Physical Output (Optional Playback — Never Changes OS Default)',
+                                border: const OutlineInputBorder(),
+                                isDense: true,
+                              ),
+                              items: [
+                                if (controller.routeMode == LiveRouteMode.micMonitor)
+                                  const DropdownMenuItem<AudioDevice?>(
+                                    value: null,
+                                    child: Text('None (Capture / Meter / Record Only)'),
+                                  ),
+                                ...controller.outputDevices.map(
+                                  (d) => DropdownMenuItem<AudioDevice?>(
+                                    value: d,
+                                    child: Text('${d.name}${d.isDefault ? " (Default)" : ""}'),
+                                  ),
+                                ),
+                              ],
+                              onChanged: controller.isRunning ? null : controller.selectOutput,
+                            ),
+                          ),
+                          OutlinedButton.icon(
+                            icon: const Icon(Icons.refresh, size: 16),
+                            label: const Text('Refresh Devices'),
+                            onPressed: controller.isRunning ? null : controller.refreshDevices,
+                          ),
+                        ],
+                      ),
+                    ],
                     const Divider(height: 22),
                     Wrap(
                       spacing: 16,
@@ -174,7 +245,11 @@ class LiveBalanceScreen extends StatelessWidget {
             const SizedBox(height: 14),
 
             // Live Meters
-            MeterPanel(meters: controller.meters),
+            MeterPanel(
+              meters: controller.meters,
+              streamHealth: controller.streamHealth,
+              isSyntheticTestSignal: controller.isSyntheticTestSignalActive,
+            ),
             const SizedBox(height: 14),
 
             // Dynamic Balance Strength (Explicitly distinct from EQ bars)

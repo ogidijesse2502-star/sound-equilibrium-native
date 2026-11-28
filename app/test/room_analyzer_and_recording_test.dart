@@ -109,12 +109,25 @@ void main() {
       }
     });
 
-    test('live mic, output render, and loopback remain pending until platform stream wiring', () {
-      final win = PlatformCapabilities.forPlatformName('Windows');
-      expect(win.roomAnalyzerMic.supported, isFalse);
-      expect(win.liveMicBalancing.supported, isFalse);
-      expect(win.liveOutputRendering.supported, isFalse);
-      expect(win.loopbackCaptureOnly.supported, isFalse);
+    test('Windows device routes stay disabled when native WASAPI symbols are absent, and Phase 5 is ALWAYS gated', () {
+      final winNoDll = PlatformCapabilities.forPlatformName(
+        'Windows',
+        hasNativeWindowsWasapiStreams: false,
+      );
+      expect(winNoDll.roomAnalyzerMic.supported, isFalse);
+      expect(winNoDll.liveMicBalancing.supported, isFalse);
+      expect(winNoDll.liveOutputRendering.supported, isFalse);
+      expect(winNoDll.loopbackCaptureOnly.supported, isFalse);
+      expect(winNoDll.wholeComputerLiveProcessing.supported, isFalse);
+
+      final winWithDll = PlatformCapabilities.forPlatformName(
+        'Windows',
+        hasNativeWindowsWasapiStreams: true,
+      );
+      expect(winWithDll.liveMicBalancing.supported, isTrue);
+      expect(winWithDll.liveOutputRendering.supported, isTrue);
+      expect(winWithDll.loopbackCaptureOnly.supported, isTrue);
+      expect(winWithDll.wholeComputerLiveProcessing.supported, isFalse);
     });
 
     test('Flutter Web marks all audio features unavailable (dart:ffi unsupported on Web)', () {

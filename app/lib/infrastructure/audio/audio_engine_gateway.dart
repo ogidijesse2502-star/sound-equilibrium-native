@@ -8,11 +8,13 @@ import '../../domain/models/sound_profile.dart';
 /// Flutter widgets never touch audio buffers or real-time callbacks.
 abstract class AudioEngineGateway {
   bool get isNativeLoaded;
+  bool get hasPlatformDeviceStreams;
   String? get loadError;
 
   Stream<MeterSnapshot> get meterStream;
 
   Future<List<AudioDevice>> enumerateDevices();
+  StreamHealthStats readStreamHealth();
   Future<void> startEngine({
     required LiveRouteMode routeMode,
     AudioDevice? inputDevice,

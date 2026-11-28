@@ -82,12 +82,22 @@ class AdvancedDynamicsPanel extends StatelessWidget {
           onChanged: (v) => onChanged(profile.copyWith(maxCutDb: v)),
         ),
         _ParamSlider(
-          label: 'Noise-Gate Floor (Prevents Boosting Silence)',
+          label: 'Noise-Gate Floor (Level-Only Threshold)',
           value: profile.noiseGateFloorDbfs,
           min: -80.0,
           max: -30.0,
           unit: 'dBFS',
           onChanged: (v) => onChanged(profile.copyWith(noiseGateFloorDbfs: v)),
+        ),
+        const Padding(
+          padding: EdgeInsets.only(left: 2, bottom: 8),
+          child: Text(
+            'Trade-off: This gate uses signal level only (cannot distinguish speech from room noise). '
+            'Signals below this floor — including very quiet speech — are held/not boosted; '
+            'steady room noise at or above this floor is treated as active and may be boosted. '
+            'Raise in noisy rooms; lower for very soft voices.',
+            style: TextStyle(fontSize: 11, color: AppTheme.textSecondary),
+          ),
         ),
         _ParamSlider(
           label: 'Compressor Threshold',

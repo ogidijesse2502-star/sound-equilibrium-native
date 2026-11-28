@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
 
@@ -165,9 +166,87 @@ final class _SeRecordingRequest extends Struct {
   external Pointer<Utf8> profileName;
 }
 
+/* --- FFI Struct Layouts matching native/platform/windows/se_wasapi_adapter.h --- */
+
+final class _SeWinDeviceInfo extends Struct {
+  @Array(256)
+  external Array<Uint8> idUtf8;
+  @Array(256)
+  external Array<Uint8> nameUtf8;
+  @Uint32()
+  external int isCapture;
+  @Uint32()
+  external int isDefault;
+  @Uint32()
+  external int sampleRateHz;
+  @Uint32()
+  external int channels;
+  @Uint32()
+  external int minPeriodFrames;
+  @Uint32()
+  external int defaultPeriodFrames;
+  @Uint32()
+  external int supportsV3Period;
+}
+
+final class _SeWinStreamConfig extends Struct {
+  @Uint32()
+  external int routeMode;
+  external Pointer<Utf8> inputDeviceId;
+  external Pointer<Utf8> outputDeviceId;
+  @Uint32()
+  external int engineSampleRateHz;
+  @Uint32()
+  external int enablePlayback;
+  @Uint32()
+  external int maxRecoveryAttempts;
+}
+
+final class _SeWinStreamStats extends Struct {
+  @Uint32()
+  external int state;
+  @Uint32()
+  external int activeRouteMode;
+  @Uint32()
+  external int captureSampleRateHz;
+  @Uint32()
+  external int renderSampleRateHz;
+  @Uint32()
+  external int capturePeriodFrames;
+  @Uint32()
+  external int renderPeriodFrames;
+  @Uint32()
+  external int captureUsedV3;
+  @Uint32()
+  external int renderUsedV3;
+  @Uint32()
+  external int queueOverruns;
+  @Uint32()
+  external int droppedCaptureFrames;
+  @Uint32()
+  external int queueUnderruns;
+  @Uint32()
+  external int underrunFrames;
+  @Uint32()
+  external int recoveryAttempts;
+  @Int32()
+  external int lastHresult;
+}
+
 typedef _MeterCbNative = Void Function(Pointer<_SeMeterFrame>, Pointer<Void>);
 
-/// Production dart:ffi gateway binding native/engine/include/se_audio_engine.h (ABI v2).
+String _decodeFixedUtf8(Array<Uint8> buf, int maxLen) {
+  final bytes = <int>[];
+  for (var i = 0; i < maxLen; i++) {
+    final b = buf[i];
+    if (b == 0) break;
+    bytes.add(b);
+  }
+  return utf8.decode(bytes, allowMalformed: true);
+}
+
+/// Production dart:ffi gateway binding native/engine/include/se_audio_engine.h (ABI v2)
+/// and (on Windows) native/platform/windows/se_wasapi_adapter.h.
 /// Receives telemetry via Dart 3.1+ NativeCallable.listener emitted ONLY from
 /// the native engine's 30 Hz non-real-time telemetry thread.
 class NativeFfiAudioEngine implements AudioEngineGateway {
@@ -178,6 +257,7 @@ class NativeFfiAudioEngine implements AudioEngineGateway {
   DynamicLibrary? _lib;
   Pointer<Void>? _engineHandle;
   NativeCallable<_MeterCbNative>? _meterListener;
+  bool _hasWinWasapi = false;
   String? _loadError;
   final StreamController<MeterSnapshot> _meterController =
       StreamController<MeterSnapshot>.broadcast();
@@ -188,6 +268,9 @@ class NativeFfiAudioEngine implements AudioEngineGateway {
 
   @override
   bool get isNativeLoaded => _lib != null && _engineHandle != null && _engineHandle != nullptr;
+
+  @override
+  bool get hasPlatformDeviceStreams => isNativeLoaded && _hasWinWasapi;
 
   @override
   String? get loadError => _loadError;
@@ -224,10 +307,33 @@ class NativeFfiAudioEngine implements AudioEngineGateway {
 
       _lib = lib;
       _engineHandle = handle;
+      _probeWindowsWasapiSymbols(lib);
       _attachMeterListener();
     } catch (e) {
       _loadError =
-          'Native audio library unavailable ($e). Build native/engine first before enabling live DSP.';
+          'Native audio library unavailable ($e). Build native/engine (or native/platform/windows on Windows) first.';
+    }
+  }
+
+  void _probeWindowsWasapiSymbols(DynamicLibrary lib) {
+    if (!Platform.isWindows) {
+      _hasWinWasapi = false;
+      return;
+    }
+    try {
+      lib.lookup<NativeFunction<Int32 Function(Uint32, Pointer<_SeWinDeviceInfo>, Uint32, Pointer<Uint32>)>>(
+        'se_win_enumerate_devices',
+      );
+      lib.lookup<NativeFunction<Int32 Function(Pointer<Void>, Pointer<_SeWinStreamConfig>)>>(
+        'se_win_stream_start',
+      );
+      lib.lookup<NativeFunction<Int32 Function()>>('se_win_stream_stop');
+      lib.lookup<NativeFunction<Int32 Function(Pointer<_SeWinStreamStats>)>>(
+        'se_win_stream_get_stats',
+      );
+      _hasWinWasapi = true;
+    } catch (_) {
+      _hasWinWasapi = false;
     }
   }
 
@@ -284,18 +390,99 @@ class NativeFfiAudioEngine implements AudioEngineGateway {
     );
   }
 
+  List<AudioDevice> _enumerateWinFlow({required bool captureFlow}) {
+    if (!hasPlatformDeviceStreams) return const [];
+    const maxDevices = 32;
+    final listPtr = calloc<_SeWinDeviceInfo>(maxDevices);
+    final countPtr = calloc<Uint32>();
+    try {
+      final enumFn = _lib!.lookupFunction<
+          Int32 Function(Uint32, Pointer<_SeWinDeviceInfo>, Uint32, Pointer<Uint32>),
+          int Function(int, Pointer<_SeWinDeviceInfo>, int, Pointer<Uint32>)>(
+        'se_win_enumerate_devices',
+      );
+      final rc = enumFn(captureFlow ? 1 : 0, listPtr, maxDevices, countPtr);
+      if (rc != 0) return const [];
+      final count = countPtr.value.clamp(0, maxDevices);
+      final out = <AudioDevice>[];
+      for (var i = 0; i < count; i++) {
+        final d = listPtr[i];
+        out.add(
+          AudioDevice(
+            id: _decodeFixedUtf8(d.idUtf8, 256),
+            name: _decodeFixedUtf8(d.nameUtf8, 256),
+            kind: captureFlow ? AudioDeviceKind.inputMicOrLine : AudioDeviceKind.outputPhysical,
+            sampleRateHz: d.sampleRateHz > 0 ? d.sampleRateHz : 48000,
+            channels: d.channels > 0 ? d.channels : 2,
+            minPeriodFrames: d.minPeriodFrames > 0 ? d.minPeriodFrames : null,
+            defaultPeriodFrames: d.defaultPeriodFrames > 0 ? d.defaultPeriodFrames : null,
+            supportsV3Period: d.supportsV3Period != 0,
+            isDefault: d.isDefault != 0,
+          ),
+        );
+      }
+      return out;
+    } finally {
+      calloc.free(listPtr);
+      calloc.free(countPtr);
+    }
+  }
+
   @override
   Future<List<AudioDevice>> enumerateDevices() async {
-    // Always include the deterministic built-in test signal for Phase 2 verification.
-    // On Windows 10/11, native se_win_enumerate_devices() appends real WASAPI endpoints.
-    return const [
-      AudioDevice(
+    final devices = <AudioDevice>[
+      // Built-in test signal is explicitly typed as AudioDeviceKind.testSignal
+      // so it is NEVER presented as a real hardware microphone.
+      const AudioDevice(
         id: 'builtin-test-signal',
-        name: 'Built-in Test Signal (440 Hz + 1 kHz + Transients)',
-        kind: AudioDeviceKind.inputMicOrLine,
-        isDefault: true,
+        name: 'Built-in Synthetic Test Signal (NOT Live Device Audio)',
+        kind: AudioDeviceKind.testSignal,
+        isDefault: false,
       ),
     ];
+    if (hasPlatformDeviceStreams) {
+      devices.addAll(_enumerateWinFlow(captureFlow: true));
+      devices.addAll(_enumerateWinFlow(captureFlow: false));
+    }
+    return devices;
+  }
+
+  @override
+  StreamHealthStats readStreamHealth() {
+    if (!hasPlatformDeviceStreams) return const StreamHealthStats();
+    final statsPtr = calloc<_SeWinStreamStats>();
+    try {
+      final fn = _lib!.lookupFunction<
+          Int32 Function(Pointer<_SeWinStreamStats>),
+          int Function(Pointer<_SeWinStreamStats>)>('se_win_stream_get_stats');
+      if (fn(statsPtr) != 0) return const StreamHealthStats();
+      final s = statsPtr.ref;
+      final state = switch (s.state) {
+        1 => NativeStreamState.starting,
+        2 => NativeStreamState.running,
+        3 => NativeStreamState.deviceLost,
+        4 => NativeStreamState.recovering,
+        5 => NativeStreamState.error,
+        _ => NativeStreamState.idle,
+      };
+      return StreamHealthStats(
+        state: state,
+        captureSampleRateHz: s.captureSampleRateHz,
+        renderSampleRateHz: s.renderSampleRateHz,
+        capturePeriodFrames: s.capturePeriodFrames,
+        renderPeriodFrames: s.renderPeriodFrames,
+        captureUsedV3: s.captureUsedV3 != 0,
+        renderUsedV3: s.renderUsedV3 != 0,
+        queueOverruns: s.queueOverruns,
+        droppedCaptureFrames: s.droppedCaptureFrames,
+        queueUnderruns: s.queueUnderruns,
+        underrunFrames: s.underrunFrames,
+        recoveryAttempts: s.recoveryAttempts,
+        lastHresult: s.lastHresult,
+      );
+    } finally {
+      calloc.free(statsPtr);
+    }
   }
 
   @override
@@ -306,24 +493,102 @@ class NativeFfiAudioEngine implements AudioEngineGateway {
   }) async {
     if (routeMode == LiveRouteMode.windowsWholeComputerGated) {
       throw StateError(
-        'Phase 5 whole-computer live processing is gated pending Windows 10/11 hardware verification.',
+        'Phase 5 whole-computer live processing is strictly gated/disabled pending Windows 10/11 hardware verification.',
       );
     }
     if (!isNativeLoaded) {
       throw StateError(_loadError ?? 'Native engine not loaded.');
     }
-    final startTest = _lib!.lookupFunction<Int32 Function(Pointer<Void>), int Function(Pointer<Void>)>(
-      'se_audio_engine_start_test_signal',
-    );
-    final rc = startTest(_engineHandle!);
-    if (rc != 0) {
-      throw StateError('Failed to start native engine stream (code $rc).');
+
+    await stopEngine();
+
+    if (routeMode == LiveRouteMode.testSignal) {
+      final startTest = _lib!.lookupFunction<Int32 Function(Pointer<Void>), int Function(Pointer<Void>)>(
+        'se_audio_engine_start_test_signal',
+      );
+      final rc = startTest(_engineHandle!);
+      if (rc != 0) {
+        throw StateError('Failed to start synthetic test signal (code $rc).');
+      }
+      return;
+    }
+
+    if (!hasPlatformDeviceStreams) {
+      throw StateError(
+        'Real platform audio streams are unavailable in the loaded library. '
+        'Build native/platform/windows on Windows 10/11 for WASAPI device I/O.',
+      );
+    }
+
+    if (routeMode == LiveRouteMode.micMonitor) {
+      if (inputDevice == null || inputDevice.kind != AudioDeviceKind.inputMicOrLine) {
+        throw StateError('Select a real Windows microphone/line-in capture device first.');
+      }
+      final cfgPtr = calloc<_SeWinStreamConfig>();
+      final pIn = inputDevice.id.toNativeUtf8();
+      final hasOut = outputDevice != null && outputDevice.kind == AudioDeviceKind.outputPhysical;
+      final pOut = hasOut ? outputDevice.id.toNativeUtf8() : ''.toNativeUtf8();
+      try {
+        cfgPtr.ref
+          ..routeMode = 1 // SE_ROUTE_MIC_MONITOR
+          ..inputDeviceId = pIn
+          ..outputDeviceId = pOut
+          ..engineSampleRateHz = _sampleRateHz
+          ..enablePlayback = hasOut ? 1 : 0
+          ..maxRecoveryAttempts = 3;
+        final startWin = _lib!.lookupFunction<
+            Int32 Function(Pointer<Void>, Pointer<_SeWinStreamConfig>),
+            int Function(Pointer<Void>, Pointer<_SeWinStreamConfig>)>('se_win_stream_start');
+        final rc = startWin(_engineHandle!, cfgPtr);
+        if (rc != 0) {
+          throw StateError('Failed to start Windows WASAPI mic stream (code $rc).');
+        }
+      } finally {
+        calloc.free(pIn);
+        calloc.free(pOut);
+        calloc.free(cfgPtr);
+      }
+      return;
+    }
+
+    if (routeMode == LiveRouteMode.loopbackCaptureOnly) {
+      if (outputDevice == null || outputDevice.kind != AudioDeviceKind.outputPhysical) {
+        throw StateError('Select a Windows physical output device to capture via WASAPI loopback.');
+      }
+      final cfgPtr = calloc<_SeWinStreamConfig>();
+      final pLoopSrc = outputDevice.id.toNativeUtf8();
+      final pEmptyOut = ''.toNativeUtf8();
+      try {
+        cfgPtr.ref
+          ..routeMode = 2 // SE_ROUTE_LOOPBACK_CAPTURE_ONLY (zero render path)
+          ..inputDeviceId = pLoopSrc
+          ..outputDeviceId = pEmptyOut
+          ..engineSampleRateHz = _sampleRateHz
+          ..enablePlayback = 0 // Structurally capture & recording ONLY
+          ..maxRecoveryAttempts = 3;
+        final startWin = _lib!.lookupFunction<
+            Int32 Function(Pointer<Void>, Pointer<_SeWinStreamConfig>),
+            int Function(Pointer<Void>, Pointer<_SeWinStreamConfig>)>('se_win_stream_start');
+        final rc = startWin(_engineHandle!, cfgPtr);
+        if (rc != 0) {
+          throw StateError('Failed to start Windows WASAPI loopback capture (code $rc).');
+        }
+      } finally {
+        calloc.free(pLoopSrc);
+        calloc.free(pEmptyOut);
+        calloc.free(cfgPtr);
+      }
+      return;
     }
   }
 
   @override
   Future<void> stopEngine() async {
     if (!isNativeLoaded) return;
+    if (hasPlatformDeviceStreams) {
+      final stopWin = _lib!.lookupFunction<Int32 Function(), int Function()>('se_win_stream_stop');
+      stopWin();
+    }
     final stopTest = _lib!.lookupFunction<Int32 Function(Pointer<Void>), int Function(Pointer<Void>)>(
       'se_audio_engine_stop_test_signal',
     );
@@ -384,7 +649,6 @@ class NativeFfiAudioEngine implements AudioEngineGateway {
   @override
   List<double> evaluateEqCurveDb(SoundProfile profile, List<double> freqsHz) {
     if (!isNativeLoaded) {
-      // Fallback visual preview directly from band gains when native DLL is absent.
       return List<double>.filled(freqsHz.length, 0.0);
     }
     final clean = profile.sanitized();
@@ -521,6 +785,10 @@ class NativeFfiAudioEngine implements AudioEngineGateway {
   @override
   void dispose() {
     if (isNativeLoaded) {
+      if (hasPlatformDeviceStreams) {
+        final stopWin = _lib!.lookupFunction<Int32 Function(), int Function()>('se_win_stream_stop');
+        stopWin();
+      }
       final setCb = _lib!.lookupFunction<
           Int32 Function(Pointer<Void>, Pointer<NativeFunction<_MeterCbNative>>, Pointer<Void>, Uint32),
           int Function(Pointer<Void>, Pointer<NativeFunction<_MeterCbNative>>, Pointer<Void>, int)>(

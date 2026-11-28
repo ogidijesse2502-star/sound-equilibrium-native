@@ -61,11 +61,16 @@ class PlatformCapabilities {
   /// Phase 5 whole-computer live processing — strictly gated on Windows 10/11 hardware verification.
   final CapabilitySupport wholeComputerLiveProcessing;
 
-  static PlatformCapabilities forCurrentPlatform() {
+  static PlatformCapabilities forCurrentPlatform({
+    bool hasNativeWindowsWasapiStreams = false,
+  }) {
     if (kIsWeb) return forPlatformName('Web');
     switch (defaultTargetPlatform) {
       case TargetPlatform.windows:
-        return forPlatformName('Windows');
+        return forPlatformName(
+          'Windows',
+          hasNativeWindowsWasapiStreams: hasNativeWindowsWasapiStreams,
+        );
       case TargetPlatform.android:
         return forPlatformName('Android');
       case TargetPlatform.linux:
@@ -79,45 +84,58 @@ class PlatformCapabilities {
     }
   }
 
-  static PlatformCapabilities forPlatformName(String name) {
+  static PlatformCapabilities forPlatformName(
+    String name, {
+    bool hasNativeWindowsWasapiStreams = false,
+  }) {
     final normalized = name.trim().toLowerCase();
     if (normalized == 'windows') {
-      return const PlatformCapabilities(
+      final winStreamsReady = hasNativeWindowsWasapiStreams;
+      return PlatformCapabilities(
         slice: TargetPlatformSlice.windows,
         platformName: 'Windows',
-        nativeTestSignalDsp: CapabilitySupport(
+        nativeTestSignalDsp: const CapabilitySupport(
           supported: true,
-          reason: 'C++17 DSP core available via dart:ffi (pending MSVC Windows DLL build verification).',
+          reason: 'Synthetic C++17 test signal via dart:ffi (NOT live device audio; pending Windows DLL build verification).',
         ),
         roomAnalyzerMic: CapabilitySupport(
-          supported: false,
-          reason: 'Pending Windows WASAPI capture stream wiring and real-device verification.',
+          supported: winStreamsReady,
+          reason: winStreamsReady
+              ? 'Windows WASAPI shared-mode microphone capture wired (pending Windows 10/11 hardware verification).'
+              : 'Windows WASAPI adapter symbols not loaded — build native/platform/windows DLL on Windows 10/11.',
         ),
         liveMicBalancing: CapabilitySupport(
-          supported: false,
-          reason: 'Pending Windows WASAPI microphone/line capture stream wiring into native engine.',
+          supported: winStreamsReady,
+          reason: winStreamsReady
+              ? 'Windows WASAPI mic/line capture -> C++17 DSP wired (pending Windows 10/11 hardware verification).'
+              : 'Windows WASAPI adapter symbols not loaded — build native/platform/windows DLL on Windows 10/11.',
         ),
         liveOutputRendering: CapabilitySupport(
-          supported: false,
-          reason: 'Pending Windows WASAPI output render stream wiring and real-device verification.',
+          supported: winStreamsReady,
+          reason: winStreamsReady
+              ? 'Windows WASAPI physical output rendering wired (optional; never changes Windows default devices).'
+              : 'Windows WASAPI adapter symbols not loaded — build native/platform/windows DLL on Windows 10/11.',
         ),
-        wavRecordingTestSignal: CapabilitySupport(
+        wavRecordingTestSignal: const CapabilitySupport(
           supported: true,
-          reason: 'Native C++17 non-blocking SPSC WAV + sidecar writer (pending Windows build verification).',
+          reason: 'Native C++17 non-blocking SPSC WAV + sidecar writer (synthetic test signal; pending Windows build verification).',
         ),
         wavRecordingMic: CapabilitySupport(
-          supported: false,
-          reason: 'Pending Windows WASAPI microphone stream wiring into native engine.',
+          supported: winStreamsReady,
+          reason: winStreamsReady
+              ? 'Windows WASAPI microphone -> Raw/Processed/Paired WAV recording wired (pending Windows hardware verification).'
+              : 'Windows WASAPI adapter symbols not loaded — build native/platform/windows DLL on Windows 10/11.',
         ),
         loopbackCaptureOnly: CapabilitySupport(
-          supported: false,
-          reason:
-              'Pending Windows WASAPI selected-output loopback stream wiring (capture/record only — NOT system-wide processing).',
+          supported: winStreamsReady,
+          reason: winStreamsReady
+              ? 'Windows selected-output WASAPI loopback — CAPTURE & RECORDING ONLY (no playback/render path; NOT system-wide processing; pending Windows hardware verification).'
+              : 'Windows WASAPI loopback capture symbols not loaded (capture/record only — NOT system-wide processing).',
         ),
-        wholeComputerLiveProcessing: CapabilitySupport(
+        wholeComputerLiveProcessing: const CapabilitySupport(
           supported: false,
           reason:
-              'Phase 5 GATED: disabled until Windows 10/11 virtual-endpoint route, licensing, crash recovery, device-change, reboot, bypass, and restore checks pass on hardware.',
+              'Phase 5 GATED / DISABLED: requires Windows 10/11 hardware verification of virtual-endpoint routing, crash/reboot recovery, device changes, bypass, and restore.',
         ),
       );
     }

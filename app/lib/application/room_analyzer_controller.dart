@@ -56,13 +56,20 @@ class RoomAnalyzerController extends ChangeNotifier {
 
   Future<void> refreshDevices() async {
     final all = await engine.enumerateDevices();
-    _inputDevices = all.where((d) => d.kind == AudioDeviceKind.inputMicOrLine).toList();
+    // Present real microphones separately from the synthetic test signal so
+    // test-signal output is never mistaken for live hardware audio.
+    _inputDevices = all
+        .where((d) =>
+            d.kind == AudioDeviceKind.inputMicOrLine ||
+            d.kind == AudioDeviceKind.testSignal)
+        .toList();
     if (_inputDevices.isEmpty) {
       _selectedInput = null;
       _status = AudioRouteStatus.noDevice;
-      _statusMessage = 'No active microphone or capture input found.';
+      _statusMessage = 'No active microphone or capture source found.';
     } else if (_selectedInput == null || !_inputDevices.any((d) => d.id == _selectedInput!.id)) {
-      _selectedInput = _inputDevices.first;
+      final realMic = _inputDevices.where((d) => d.kind == AudioDeviceKind.inputMicOrLine).firstOrNull;
+      _selectedInput = realMic ?? _inputDevices.first;
       if (_status == AudioRouteStatus.noDevice) {
         _status = AudioRouteStatus.idle;
         _statusMessage = null;
@@ -116,9 +123,11 @@ class RoomAnalyzerController extends ChangeNotifier {
       _statusMessage = null;
       notifyListeners();
 
+      final isSynthetic = _selectedInput!.isSyntheticTestSignal;
       await engine.startEngine(
-        routeMode: LiveRouteMode.testSignal,
+        routeMode: isSynthetic ? LiveRouteMode.testSignal : LiveRouteMode.micMonitor,
         inputDevice: _selectedInput,
+        outputDevice: null, // Room Analyzer never plays back captured mic audio
       );
 
       _activeSession ??= AnalyzerSession(

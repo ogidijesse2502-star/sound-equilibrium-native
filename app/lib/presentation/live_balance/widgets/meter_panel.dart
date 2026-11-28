@@ -1,14 +1,22 @@
 import 'package:flutter/material.dart';
 
+import '../../../domain/models/audio_device.dart';
 import '../../../domain/models/live_engine_state.dart';
 import '../../theme/app_theme.dart';
 
 /// Phase 2 Real-time telemetry meter panel (driven by native 30 Hz NativeCallable.listener).
 /// Uses explicit relative dBFS and dB gain-change units (never mislabeled as LUFS or SPL).
 class MeterPanel extends StatelessWidget {
-  const MeterPanel({super.key, required this.meters});
+  const MeterPanel({
+    super.key,
+    required this.meters,
+    this.streamHealth = const StreamHealthStats(),
+    this.isSyntheticTestSignal = false,
+  });
 
   final MeterSnapshot meters;
+  final StreamHealthStats streamHealth;
+  final bool isSyntheticTestSignal;
 
   @override
   Widget build(BuildContext context) {
@@ -18,23 +26,46 @@ class MeterPanel extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Row(
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
               children: [
-                const Text(
-                  'Live Signal Meters & Dynamics Telemetry (Relative dBFS)',
-                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+                Text(
+                  isSyntheticTestSignal
+                      ? 'Synthetic Test-Signal Meters (NOT Live Device Audio — Relative dBFS)'
+                      : 'Live Signal Meters & Dynamics Telemetry (Relative dBFS)',
+                  style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
                 ),
-                const Spacer(),
+                if (isSyntheticTestSignal)
+                  const _Badge(
+                    label: 'SYNTHETIC TEST SIGNAL',
+                    color: AppTheme.accentAmber,
+                  ),
                 _Badge(
                   label: meters.outputClipped ? 'OUTPUT CLIP' : 'CEILING SAFE',
                   color: meters.outputClipped ? AppTheme.accentRed : AppTheme.accentTeal,
                 ),
-                const SizedBox(width: 8),
                 _Badge(
                   label: 'XRuns: ${meters.xrunCount}',
                   color: meters.xrunCount > 0 ? AppTheme.accentAmber : AppTheme.textSecondary,
                 ),
-                const SizedBox(width: 8),
+                if (!isSyntheticTestSignal && streamHealth.state != NativeStreamState.idle) ...[
+                  _Badge(
+                    label: 'Stream: ${streamHealth.state.label}',
+                    color: streamHealth.state == NativeStreamState.running
+                        ? AppTheme.accentTeal
+                        : AppTheme.accentAmber,
+                  ),
+                  _Badge(
+                    label: 'Overruns: ${streamHealth.queueOverruns} (Drop: ${streamHealth.droppedCaptureFrames})',
+                    color: streamHealth.queueOverruns > 0 ? AppTheme.accentRed : AppTheme.textSecondary,
+                  ),
+                  _Badge(
+                    label: 'Underruns: ${streamHealth.queueUnderruns}',
+                    color: streamHealth.queueUnderruns > 0 ? AppTheme.accentAmber : AppTheme.textSecondary,
+                  ),
+                ],
                 _Badge(
                   label: 'DSP: ${meters.callbackLastUs.toStringAsFixed(1)} µs',
                   color: AppTheme.accentBlue,

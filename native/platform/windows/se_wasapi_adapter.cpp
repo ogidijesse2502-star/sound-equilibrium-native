@@ -1,56 +1,625 @@
 // Sound Equilibrium — Windows 10/11 WASAPI Platform Adapter (Phases 1, 2, 4)
-// STATUS: source-reviewed / pending Windows verification (NOT compiled or run in Linux sandbox).
+// STATUS: source-reviewed / pending Windows MSVC build & hardware verification.
 //
-// Exposes Windows WASAPI device enumeration (with runtime IAudioClient3 period
-// probing), Mic/Line capture & monitoring, and Selected-Output Loopback Capture
-// ONLY (structurally zero render output).
-//
-// Phase 5 (Whole-Computer Virtual Endpoint Route) is intentionally GATED here
-// and returns SE_ERR_INVALID_STATE until Windows 10/11 hardware verification passes.
+// Implements:
+//  1. Active WASAPI endpoint enumeration with runtime IAudioClient3::GetSharedModeEnginePeriod
+//     discovery (read-only; NEVER modifies Windows default devices).
+//  2. Live Mic/Line Capture -> format conversion -> rate conversion -> se_audio_engine_process_block()
+//     -> lock-free StereoStreamRing -> optional physical WASAPI playback output + WAV recording.
+//  3. Selected-Output WASAPI Loopback -> format/rate conversion -> se_audio_engine_process_block()
+//     for CAPTURE AND RECORDING ONLY (structurally zero IAudioRenderClient / playback path).
+//  4. Device-loss detection (IMMNotificationClient + AUDCLNT_E_DEVICE_INVALIDATED) with bounded
+//     non-RT recovery (max 3 attempts) and clean WAV recording finalization on disconnect.
+//  5. Phase 5 (Whole-Computer Virtual Endpoint Route) STRICTLY GATED / DISABLED.
 
 #ifdef _WIN32
+
+#include "se_wasapi_adapter.h"
+#include "se_stream_bridge.hpp"
 
 #include <windows.h>
 #include <audioclient.h>
 #include <avrt.h>
 #include <functiondiscoverykeys_devpkey.h>
+#include <ksmedia.h>
 #include <mmdeviceapi.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <atomic>
-#include <cstdio>
+#include <chrono>
+#include <cmath>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
 
-#include "se_audio_engine.h"
-#include "se_spsc_ring.hpp"
-
 using Microsoft::WRL::ComPtr;
 
-extern "C" {
+namespace {
 
-typedef struct SeWinDeviceInfo {
-  char id_utf8[256];
-  char name_utf8[256];
-  uint32_t is_capture;            /* 1 = capture (mic/line), 0 = render (speaker/loopback) */
-  uint32_t sample_rate_hz;
-  uint32_t min_period_frames;
-  uint32_t default_period_frames;
-  uint32_t supports_v3_period;
-} SeWinDeviceInfo;
+static_assert(std::atomic<uint32_t>::is_always_lock_free,
+              "Windows WASAPI RT state atomics must be always lock-free");
+static_assert(std::atomic<int32_t>::is_always_lock_free,
+              "Windows WASAPI RT HRESULT atomics must be always lock-free");
 
-static void wide_to_utf8(const wchar_t* src, char* dst, size_t dst_len) {
+std::wstring utf8_to_wide(const char* src) {
+  if (!src || src[0] == '\0') return std::wstring();
+  int len = MultiByteToWideChar(CP_UTF8, 0, src, -1, nullptr, 0);
+  if (len <= 1) return std::wstring();
+  std::wstring out(static_cast<size_t>(len - 1), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, src, -1, &out[0], len);
+  return out;
+}
+
+void wide_to_utf8(const wchar_t* src, char* dst, size_t dst_len) {
   if (!src || !dst || dst_len == 0) return;
   int n = WideCharToMultiByte(CP_UTF8, 0, src, -1, dst, static_cast<int>(dst_len), nullptr, nullptr);
   if (n <= 0) dst[0] = '\0';
 }
 
+/* Detects exact PCM / IEEE Float sample format from WASAPI WAVEFORMATEX / WAVEFORMATEXTENSIBLE */
+bool detect_sample_format(const WAVEFORMATEX* fmt, se::SampleFormat& out_fmt) {
+  if (!fmt) return false;
+  if (fmt->wFormatTag == WAVE_FORMAT_IEEE_FLOAT && fmt->wBitsPerSample == 32) {
+    out_fmt = se::SampleFormat::kFloat32;
+    return true;
+  }
+  if (fmt->wFormatTag == WAVE_FORMAT_PCM) {
+    if (fmt->wBitsPerSample == 16) {
+      out_fmt = se::SampleFormat::kPcm16;
+      return true;
+    }
+    if (fmt->wBitsPerSample == 24) {
+      out_fmt = se::SampleFormat::kPcm24Packed;
+      return true;
+    }
+    if (fmt->wBitsPerSample == 32) {
+      out_fmt = se::SampleFormat::kPcm32;
+      return true;
+    }
+    return false;
+  }
+  if (fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE &&
+      fmt->cbSize >= (sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX))) {
+    const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(fmt);
+    if (IsEqualGUID(ext->SubFormat, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) && fmt->wBitsPerSample == 32) {
+      out_fmt = se::SampleFormat::kFloat32;
+      return true;
+    }
+    if (IsEqualGUID(ext->SubFormat, KSDATAFORMAT_SUBTYPE_PCM)) {
+      if (fmt->wBitsPerSample == 16) {
+        out_fmt = se::SampleFormat::kPcm16;
+        return true;
+      }
+      if (fmt->wBitsPerSample == 24) {
+        out_fmt = se::SampleFormat::kPcm24Packed;
+        return true;
+      }
+      if (fmt->wBitsPerSample == 32) {
+        out_fmt = se::SampleFormat::kPcm32;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /*
- * Enumerates active Windows WASAPI endpoints and queries runtime
- * IAudioClient3::GetSharedModeEnginePeriod for each endpoint.
+ * Initializes a shared-mode WASAPI IAudioClient3 using its runtime-discovered
+ * minimum period when supported (non-loopback streams), falling back cleanly to
+ * IAudioClient::Initialize at the driver's default period.
  */
+HRESULT init_shared_client(IMMDevice* device,
+                           bool is_loopback,
+                           HANDLE event_handle,
+                           ComPtr<IAudioClient3>& out_client,
+                           WAVEFORMATEX** out_mix_fmt,
+                           uint32_t& out_period_frames,
+                           uint32_t& out_used_v3) {
+  out_period_frames = 0u;
+  out_used_v3 = 0u;
+
+  HRESULT hr = device->Activate(__uuidof(IAudioClient3), CLSCTX_ALL, nullptr,
+                                reinterpret_cast<void**>(out_client.GetAddressOf()));
+  if (FAILED(hr)) return hr;
+
+  hr = out_client->GetMixFormat(out_mix_fmt);
+  if (FAILED(hr) || !(*out_mix_fmt)) return FAILED(hr) ? hr : E_FAIL;
+
+  const DWORD flags = is_loopback
+      ? AUDCLNT_STREAMFLAGS_LOOPBACK /* Timer/poll-safe because loopback emits no events in silence */
+      : AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+
+  if (!is_loopback) {
+    UINT32 def_p = 0, fund_p = 0, min_p = 0, max_p = 0;
+    if (SUCCEEDED(out_client->GetSharedModeEnginePeriod(*out_mix_fmt, &def_p, &fund_p, &min_p, &max_p)) &&
+        min_p > 0) {
+      hr = out_client->InitializeSharedAudioStream(flags, min_p, *out_mix_fmt, nullptr);
+      if (SUCCEEDED(hr)) {
+        out_period_frames = min_p;
+        out_used_v3 = 1u;
+      }
+    }
+  }
+
+  if (out_used_v3 == 0u) {
+    REFERENCE_TIME def_rt = 0, min_rt = 0;
+    out_client->GetDevicePeriod(&def_rt, &min_rt);
+    if (def_rt <= 0) def_rt = 100000; /* 10 ms fallback */
+    const REFERENCE_TIME buf_duration = is_loopback ? (def_rt * 4) : def_rt;
+    hr = out_client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, buf_duration, 0,
+                                *out_mix_fmt, nullptr);
+    if (FAILED(hr)) return hr;
+    out_period_frames = static_cast<uint32_t>(
+        (static_cast<double>(def_rt) / 10000000.0) * static_cast<double>((*out_mix_fmt)->nSamplesPerSec));
+  }
+
+  if (!is_loopback && event_handle != nullptr) {
+    hr = out_client->SetEventHandle(event_handle);
+    if (FAILED(hr)) return hr;
+  }
+
+  return S_OK;
+}
+
+/* Non-RT COM device notification listener signaling device removal/state change */
+class DeviceChangeWatcher final : public IMMNotificationClient {
+ public:
+  DeviceChangeWatcher(std::wstring watch_in,
+                      std::wstring watch_out,
+                      std::atomic<uint32_t>& device_lost_flag)
+      : watch_in_(std::move(watch_in)),
+        watch_out_(std::move(watch_out)),
+        device_lost_flag_(device_lost_flag) {}
+
+  ULONG STDMETHODCALLTYPE AddRef() override {
+    return static_cast<ULONG>(ref_count_.fetch_add(1, std::memory_order_relaxed) + 1);
+  }
+  ULONG STDMETHODCALLTYPE Release() override {
+    ULONG n = static_cast<ULONG>(ref_count_.fetch_sub(1, std::memory_order_acq_rel) - 1);
+    if (n == 0) delete this;
+    return n;
+  }
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+    if (!ppv) return E_POINTER;
+    if (riid == __uuidof(IUnknown) || riid == __uuidof(IMMNotificationClient)) {
+      *ppv = static_cast<IMMNotificationClient*>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+  }
+
+  HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR pwstrDeviceId, DWORD dwNewState) override {
+    if (pwstrDeviceId && dwNewState != DEVICE_STATE_ACTIVE && matches(pwstrDeviceId)) {
+      device_lost_flag_.store(1u, std::memory_order_release);
+    }
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR pwstrDeviceId) override {
+    if (pwstrDeviceId && matches(pwstrDeviceId)) {
+      device_lost_flag_.store(1u, std::memory_order_release);
+    }
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override { return S_OK; }
+  HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow, ERole, LPCWSTR) override {
+    return S_OK; /* Never silently switch endpoints when OS defaults change */
+  }
+  HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override {
+    return S_OK;
+  }
+
+ private:
+  bool matches(LPCWSTR id) const {
+    return (!watch_in_.empty() && watch_in_ == id) ||
+           (!watch_out_.empty() && watch_out_ == id);
+  }
+
+  std::atomic<uint32_t> ref_count_{1u};
+  std::wstring watch_in_;
+  std::wstring watch_out_;
+  std::atomic<uint32_t>& device_lost_flag_;
+};
+
+struct WasapiSession {
+  std::mutex control_mutex;
+
+  SeAudioEngine* engine = nullptr;
+  uint32_t route_mode = SE_ROUTE_MIC_MONITOR;
+  uint32_t engine_sample_rate_hz = 48000u;
+  bool enable_playback = false;
+  uint32_t max_recovery_attempts = 3u;
+  std::wstring input_id;
+  std::wstring output_id;
+
+  std::atomic<uint32_t> stop_requested{0u};
+  std::atomic<uint32_t> device_lost_flag{0u};
+  std::atomic<uint32_t> state{SE_WIN_STATE_IDLE};
+  std::atomic<uint32_t> capture_sr{0u};
+  std::atomic<uint32_t> render_sr{0u};
+  std::atomic<uint32_t> capture_period{0u};
+  std::atomic<uint32_t> render_period{0u};
+  std::atomic<uint32_t> capture_v3{0u};
+  std::atomic<uint32_t> render_v3{0u};
+  std::atomic<uint32_t> recovery_attempts{0u};
+  std::atomic<int32_t> last_hr{S_OK};
+
+  se::StereoStreamRing<16384> bridge_ring;
+  std::thread supervisor_thread;
+
+  void stop_and_join() {
+    stop_requested.store(1u, std::memory_order_release);
+    if (supervisor_thread.joinable()) {
+      supervisor_thread.join();
+    }
+    state.store(SE_WIN_STATE_IDLE, std::memory_order_release);
+  }
+};
+
+WasapiSession g_session;
+
+/*
+ * Runs one active capture + optional render WASAPI streaming epoch until
+ * stop_requested or device_lost_flag triggers.
+ * Returns S_OK on clean user stop, or error/AUDCLNT_E_DEVICE_INVALIDATED on device loss.
+ */
+HRESULT run_single_wasapi_epoch(WasapiSession* s) {
+  HRESULT hr_co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  const bool need_uninit = SUCCEEDED(hr_co);
+
+  ComPtr<IMMDeviceEnumerator> enumerator;
+  HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                __uuidof(IMMDeviceEnumerator),
+                                reinterpret_cast<void**>(enumerator.GetAddressOf()));
+  if (FAILED(hr)) {
+    if (need_uninit) CoUninitialize();
+    return hr;
+  }
+
+  const bool is_loopback = (s->route_mode == SE_ROUTE_LOOPBACK_CAPTURE_ONLY);
+  const bool do_render = (!is_loopback) && s->enable_playback && (!s->output_id.empty());
+
+  ComPtr<IMMDevice> cap_dev;
+  if (!s->input_id.empty()) {
+    hr = enumerator->GetDevice(s->input_id.c_str(), cap_dev.GetAddressOf());
+  } else {
+    hr = enumerator->GetDefaultAudioEndpoint(is_loopback ? eRender : eCapture, eConsole,
+                                             cap_dev.GetAddressOf());
+  }
+  if (FAILED(hr) || !cap_dev) {
+    if (need_uninit) CoUninitialize();
+    return FAILED(hr) ? hr : E_FAIL;
+  }
+
+  ComPtr<IMMDevice> ren_dev;
+  if (do_render) {
+    hr = enumerator->GetDevice(s->output_id.c_str(), ren_dev.GetAddressOf());
+    if (FAILED(hr) || !ren_dev) {
+      if (need_uninit) CoUninitialize();
+      return FAILED(hr) ? hr : E_FAIL;
+    }
+  }
+
+  /* Register non-RT device watcher */
+  DeviceChangeWatcher* watcher =
+      new DeviceChangeWatcher(s->input_id, do_render ? s->output_id : std::wstring(),
+                              s->device_lost_flag);
+  enumerator->RegisterEndpointNotificationCallback(watcher);
+
+  HANDLE cap_event = is_loopback ? nullptr : CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  HANDLE ren_event = do_render ? CreateEventW(nullptr, FALSE, FALSE, nullptr) : nullptr;
+
+  ComPtr<IAudioClient3> cap_client;
+  WAVEFORMATEX* cap_mix = nullptr;
+  uint32_t cap_period_frames = 0, cap_v3 = 0;
+  hr = init_shared_client(cap_dev.Get(), is_loopback, cap_event, cap_client, &cap_mix,
+                          cap_period_frames, cap_v3);
+  se::SampleFormat cap_fmt = se::SampleFormat::kFloat32;
+  if (SUCCEEDED(hr) && !detect_sample_format(cap_mix, cap_fmt)) {
+    hr = AUDCLNT_E_UNSUPPORTED_FORMAT;
+  }
+
+  ComPtr<IAudioCaptureClient> cap_reader;
+  if (SUCCEEDED(hr)) {
+    hr = cap_client->GetService(__uuidof(IAudioCaptureClient),
+                                reinterpret_cast<void**>(cap_reader.GetAddressOf()));
+  }
+
+  ComPtr<IAudioClient3> ren_client;
+  ComPtr<IAudioRenderClient> ren_writer;
+  WAVEFORMATEX* ren_mix = nullptr;
+  uint32_t ren_period_frames = 0, ren_v3 = 0;
+  UINT32 ren_buffer_frames = 0;
+  se::SampleFormat ren_fmt = se::SampleFormat::kFloat32;
+
+  if (SUCCEEDED(hr) && do_render) {
+    hr = init_shared_client(ren_dev.Get(), false, ren_event, ren_client, &ren_mix,
+                            ren_period_frames, ren_v3);
+    if (SUCCEEDED(hr) && !detect_sample_format(ren_mix, ren_fmt)) {
+      hr = AUDCLNT_E_UNSUPPORTED_FORMAT;
+    }
+    if (SUCCEEDED(hr)) {
+      hr = ren_client->GetBufferSize(&ren_buffer_frames);
+    }
+    if (SUCCEEDED(hr)) {
+      hr = ren_client->GetService(__uuidof(IAudioRenderClient),
+                                  reinterpret_cast<void**>(ren_writer.GetAddressOf()));
+    }
+  }
+
+  if (FAILED(hr)) {
+    if (cap_mix) CoTaskMemFree(cap_mix);
+    if (ren_mix) CoTaskMemFree(ren_mix);
+    if (cap_event) CloseHandle(cap_event);
+    if (ren_event) CloseHandle(ren_event);
+    enumerator->UnregisterEndpointNotificationCallback(watcher);
+    watcher->Release();
+    if (need_uninit) CoUninitialize();
+    return hr;
+  }
+
+  s->bridge_ring.reset();
+  s->capture_sr.store(cap_mix->nSamplesPerSec, std::memory_order_relaxed);
+  s->capture_period.store(cap_period_frames, std::memory_order_relaxed);
+  s->capture_v3.store(cap_v3, std::memory_order_relaxed);
+  s->render_sr.store(do_render ? ren_mix->nSamplesPerSec : 0u, std::memory_order_relaxed);
+  s->render_period.store(ren_period_frames, std::memory_order_relaxed);
+  s->render_v3.store(ren_v3, std::memory_order_relaxed);
+
+  /* Report estimated shared-mode period latency to engine telemetry */
+  const float cap_ms = (1000.0f * static_cast<float>(cap_period_frames)) /
+                       static_cast<float>(std::max<DWORD>(1, cap_mix->nSamplesPerSec));
+  const float ren_ms = do_render
+      ? (1000.0f * static_cast<float>(ren_period_frames)) /
+            static_cast<float>(std::max<DWORD>(1, ren_mix->nSamplesPerSec))
+      : 0.0f;
+  se_audio_engine_set_reported_latency_ms(s->engine, cap_ms + ren_ms);
+
+  /* Pre-allocate all RT scratch buffers BEFORE starting streams (zero allocations in RT loops) */
+  constexpr uint32_t kMaxScratchFrames = 8192u;
+  std::vector<float> cap_stereo_buf(kMaxScratchFrames * 2u, 0.0f);
+  std::vector<float> cap_resampled_buf(kMaxScratchFrames * 2u, 0.0f);
+  std::vector<float> dsp_out_buf(kMaxScratchFrames * 2u, 0.0f);
+
+  se::StereoLinearResampler cap_resampler;
+  cap_resampler.configure(cap_mix->nSamplesPerSec, s->engine_sample_rate_hz);
+
+  std::atomic<int32_t> rt_error{S_OK};
+  std::thread render_thread;
+
+  if (do_render) {
+    /* Pre-fill render buffer with silence before Start() */
+    BYTE* init_buf = nullptr;
+    if (SUCCEEDED(ren_writer->GetBuffer(ren_buffer_frames, &init_buf)) && init_buf) {
+      std::memset(init_buf, 0, static_cast<size_t>(ren_buffer_frames) * ren_mix->nBlockAlign);
+      ren_writer->ReleaseBuffer(ren_buffer_frames, AUDCLNT_BUFFERFLAGS_SILENT);
+    }
+
+    const uint32_t ren_rate = ren_mix->nSamplesPerSec;
+    const uint32_t ren_ch = ren_mix->nChannels;
+    const uint32_t eng_rate = s->engine_sample_rate_hz;
+
+    render_thread = std::thread([&, ren_rate, ren_ch, eng_rate]() {
+      DWORD task_idx = 0;
+      HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task_idx);
+
+      std::vector<float> pop_buf(kMaxScratchFrames * 2u, 0.0f);
+      std::vector<float> resamp_buf(kMaxScratchFrames * 2u, 0.0f);
+      se::StereoLinearResampler ren_resampler;
+      ren_resampler.configure(eng_rate, ren_rate);
+
+      while (s->stop_requested.load(std::memory_order_acquire) == 0u &&
+             s->device_lost_flag.load(std::memory_order_acquire) == 0u &&
+             rt_error.load(std::memory_order_acquire) == S_OK) {
+        DWORD wait_res = WaitForSingleObject(ren_event, 50);
+        if (wait_res != WAIT_OBJECT_0) continue;
+
+        UINT32 padding = 0;
+        HRESULT rhr = ren_client->GetCurrentPadding(&padding);
+        if (FAILED(rhr)) {
+          rt_error.store(static_cast<int32_t>(rhr), std::memory_order_release);
+          break;
+        }
+        const UINT32 avail = (ren_buffer_frames > padding) ? (ren_buffer_frames - padding) : 0u;
+        if (avail == 0u) continue;
+        const uint32_t to_write = std::min<uint32_t>(avail, kMaxScratchFrames);
+
+        BYTE* dst_bytes = nullptr;
+        rhr = ren_writer->GetBuffer(to_write, &dst_bytes);
+        if (FAILED(rhr) || !dst_bytes) {
+          rt_error.store(static_cast<int32_t>(rhr), std::memory_order_release);
+          break;
+        }
+
+        const float* final_stereo = nullptr;
+        if (ren_resampler.is_passthrough()) {
+          const uint32_t got = s->bridge_ring.pop_interleaved(pop_buf.data(), to_write);
+          if (got < to_write) se_audio_engine_report_xrun(s->engine);
+          final_stereo = pop_buf.data();
+        } else {
+          const uint32_t need_in = std::min<uint32_t>(
+              kMaxScratchFrames,
+              static_cast<uint32_t>(std::ceil(static_cast<double>(to_write) *
+                                              static_cast<double>(eng_rate) /
+                                              static_cast<double>(ren_rate))) + 2u);
+          const uint32_t got = s->bridge_ring.pop_interleaved(pop_buf.data(), need_in);
+          if (got < need_in) se_audio_engine_report_xrun(s->engine);
+          const uint32_t produced =
+              ren_resampler.process(pop_buf.data(), need_in, resamp_buf.data(), to_write);
+          if (produced < to_write) {
+            std::memset(resamp_buf.data() + static_cast<size_t>(produced) * 2u, 0,
+                        static_cast<size_t>(to_write - produced) * 2u * sizeof(float));
+          }
+          final_stereo = resamp_buf.data();
+        }
+
+        se::convert_from_stereo_float32(final_stereo, to_write, ren_ch, ren_fmt, dst_bytes);
+        rhr = ren_writer->ReleaseBuffer(to_write, 0);
+        if (FAILED(rhr)) {
+          rt_error.store(static_cast<int32_t>(rhr), std::memory_order_release);
+          break;
+        }
+      }
+
+      if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
+    });
+  }
+
+  hr = cap_client->Start();
+  if (SUCCEEDED(hr) && do_render) {
+    hr = ren_client->Start();
+  }
+
+  if (SUCCEEDED(hr)) {
+    s->state.store(SE_WIN_STATE_RUNNING, std::memory_order_release);
+
+    DWORD cap_task_idx = 0;
+    HANDLE cap_mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &cap_task_idx);
+
+    while (s->stop_requested.load(std::memory_order_acquire) == 0u &&
+           s->device_lost_flag.load(std::memory_order_acquire) == 0u &&
+           rt_error.load(std::memory_order_acquire) == S_OK) {
+      if (is_loopback) {
+        /* Loopback produces no event callbacks during desktop silence; bounded short sleep */
+        Sleep(5);
+      } else {
+        WaitForSingleObject(cap_event, 50);
+      }
+
+      UINT32 packet_frames = 0;
+      HRESULT chr = cap_reader->GetNextPacketSize(&packet_frames);
+      if (FAILED(chr)) {
+        rt_error.store(static_cast<int32_t>(chr), std::memory_order_release);
+        break;
+      }
+
+      while (packet_frames > 0u) {
+        BYTE* data = nullptr;
+        UINT32 frames = 0;
+        DWORD flags = 0;
+        chr = cap_reader->GetBuffer(&data, &frames, &flags, nullptr, nullptr);
+        if (FAILED(chr)) {
+          rt_error.store(static_cast<int32_t>(chr), std::memory_order_release);
+          break;
+        }
+
+        if (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) {
+          se_audio_engine_report_xrun(s->engine);
+        }
+
+        const uint32_t chunk = std::min<uint32_t>(frames, kMaxScratchFrames);
+        if ((flags & AUDCLNT_BUFFERFLAGS_SILENT) || data == nullptr) {
+          std::memset(cap_stereo_buf.data(), 0, static_cast<size_t>(chunk) * 2u * sizeof(float));
+        } else {
+          se::convert_to_stereo_float32(data, chunk, cap_mix->nChannels, cap_fmt,
+                                        cap_stereo_buf.data());
+        }
+
+        cap_reader->ReleaseBuffer(frames);
+
+        const float* eng_in = cap_stereo_buf.data();
+        uint32_t eng_frames = chunk;
+        if (!cap_resampler.is_passthrough()) {
+          eng_frames = cap_resampler.process(cap_stereo_buf.data(), chunk,
+                                             cap_resampled_buf.data(), kMaxScratchFrames);
+          eng_in = cap_resampled_buf.data();
+        }
+
+        if (eng_frames > 0u) {
+          se_audio_engine_process_block(s->engine, eng_in, dsp_out_buf.data(), eng_frames);
+          if (do_render) {
+            const uint32_t dropped =
+                s->bridge_ring.push_interleaved(dsp_out_buf.data(), eng_frames);
+            if (dropped > 0u) {
+              se_audio_engine_report_xrun(s->engine);
+            }
+          }
+        }
+
+        chr = cap_reader->GetNextPacketSize(&packet_frames);
+        if (FAILED(chr)) {
+          rt_error.store(static_cast<int32_t>(chr), std::memory_order_release);
+          break;
+        }
+      }
+    }
+
+    if (cap_mmcss) AvRevertMmThreadCharacteristics(cap_mmcss);
+    cap_client->Stop();
+    if (do_render) ren_client->Stop();
+  }
+
+  /* Ensure render thread exits cleanly */
+  const int32_t final_rt_hr = rt_error.load(std::memory_order_acquire);
+  if (render_thread.joinable()) {
+    if (ren_event) SetEvent(ren_event);
+    render_thread.join();
+  }
+
+  if (cap_mix) CoTaskMemFree(cap_mix);
+  if (ren_mix) CoTaskMemFree(ren_mix);
+  if (cap_event) CloseHandle(cap_event);
+  if (ren_event) CloseHandle(ren_event);
+  enumerator->UnregisterEndpointNotificationCallback(watcher);
+  watcher->Release();
+  if (need_uninit) CoUninitialize();
+
+  if (s->stop_requested.load(std::memory_order_acquire) != 0u) return S_OK;
+  if (s->device_lost_flag.load(std::memory_order_acquire) != 0u) {
+    return AUDCLNT_E_DEVICE_INVALIDATED;
+  }
+  return FAILED(hr) ? hr : static_cast<HRESULT>(final_rt_hr);
+}
+
+/* Non-RT supervisor thread with bounded device-loss recovery (max 3 attempts) */
+void supervisor_loop(WasapiSession* s) {
+  s->recovery_attempts.store(0u, std::memory_order_relaxed);
+
+  for (;;) {
+    s->device_lost_flag.store(0u, std::memory_order_release);
+    HRESULT hr = run_single_wasapi_epoch(s);
+    s->last_hr.store(static_cast<int32_t>(hr), std::memory_order_release);
+
+    if (s->stop_requested.load(std::memory_order_acquire) != 0u) {
+      s->state.store(SE_WIN_STATE_IDLE, std::memory_order_release);
+      return;
+    }
+
+    /* Cleanly finalize any active Phase 4 recording on device disconnect */
+    se_recorder_stop(s->engine, "audio_device_disconnected");
+
+    const bool is_device_loss = (hr == AUDCLNT_E_DEVICE_INVALIDATED ||
+                                 hr == AUDCLNT_E_SERVICE_NOT_RUNNING ||
+                                 s->device_lost_flag.load(std::memory_order_acquire) != 0u);
+    const uint32_t attempt = s->recovery_attempts.load(std::memory_order_relaxed);
+    if (!is_device_loss || attempt >= s->max_recovery_attempts) {
+      s->state.store(is_device_loss ? SE_WIN_STATE_DEVICE_LOST : SE_WIN_STATE_ERROR,
+                     std::memory_order_release);
+      return;
+    }
+
+    s->recovery_attempts.store(attempt + 1u, std::memory_order_relaxed);
+    s->state.store(SE_WIN_STATE_RECOVERING, std::memory_order_release);
+
+    /* Bounded 500 ms backoff before retry (interruptible by stop_requested) */
+    for (int i = 0; i < 10; ++i) {
+      if (s->stop_requested.load(std::memory_order_acquire) != 0u) {
+        s->state.store(SE_WIN_STATE_IDLE, std::memory_order_release);
+        return;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+  }
+}
+
+}  // namespace
+
+extern "C" {
+
 SE_API int32_t se_win_enumerate_devices(uint32_t capture_flow,
                                         SeWinDeviceInfo* out_list,
                                         uint32_t max_count,
@@ -68,6 +637,19 @@ SE_API int32_t se_win_enumerate_devices(uint32_t capture_flow,
   if (FAILED(hr)) {
     if (need_uninit) CoUninitialize();
     return SE_ERR_INTERNAL;
+  }
+
+  /* Read current default ID (read-only; NEVER modified) */
+  std::wstring default_id;
+  ComPtr<IMMDevice> def_dev;
+  if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(capture_flow ? eCapture : eRender,
+                                                    eConsole, def_dev.GetAddressOf())) &&
+      def_dev) {
+    LPWSTR raw_def = nullptr;
+    if (SUCCEEDED(def_dev->GetId(&raw_def)) && raw_def) {
+      default_id = raw_def;
+      CoTaskMemFree(raw_def);
+    }
   }
 
   ComPtr<IMMDeviceCollection> collection;
@@ -91,6 +673,7 @@ SE_API int32_t se_win_enumerate_devices(uint32_t capture_flow,
 
     LPWSTR raw_id = nullptr;
     if (SUCCEEDED(dev->GetId(&raw_id)) && raw_id) {
+      if (!default_id.empty() && default_id == raw_id) info.is_default = 1u;
       wide_to_utf8(raw_id, info.id_utf8, sizeof(info.id_utf8));
       CoTaskMemFree(raw_id);
     }
@@ -112,6 +695,7 @@ SE_API int32_t se_win_enumerate_devices(uint32_t capture_flow,
       WAVEFORMATEX* mix = nullptr;
       if (SUCCEEDED(client3->GetMixFormat(&mix)) && mix) {
         info.sample_rate_hz = mix->nSamplesPerSec;
+        info.channels = mix->nChannels;
         UINT32 def_p = 0, fund_p = 0, min_p = 0, max_p = 0;
         if (SUCCEEDED(client3->GetSharedModeEnginePeriod(mix, &def_p, &fund_p, &min_p, &max_p))) {
           info.supports_v3_period = 1u;
@@ -131,12 +715,70 @@ SE_API int32_t se_win_enumerate_devices(uint32_t capture_flow,
   return SE_OK;
 }
 
-/*
- * Phase 5 gate: explicitly rejects whole-computer virtual endpoint routing
- * until live Windows 10/11 hardware verification and crash/reboot recovery checks pass.
- */
+SE_API int32_t se_win_stream_start(SeAudioEngine* engine, const SeWinStreamConfig* cfg) {
+  if (!engine || !cfg) return SE_ERR_INVALID_ARG;
+
+  /* Strictly reject Phase 5 whole-computer virtual endpoint routing */
+  if (cfg->route_mode == SE_ROUTE_WINDOWS_VIRTUAL_BRIDGE_GATED) {
+    return SE_ERR_INVALID_STATE;
+  }
+  if (cfg->route_mode != SE_ROUTE_MIC_MONITOR &&
+      cfg->route_mode != SE_ROUTE_LOOPBACK_CAPTURE_ONLY) {
+    return SE_ERR_INVALID_ARG;
+  }
+
+  std::lock_guard<std::mutex> lock(g_session.control_mutex);
+  g_session.stop_and_join();
+
+  g_session.engine = engine;
+  g_session.route_mode = cfg->route_mode;
+  g_session.engine_sample_rate_hz =
+      (cfg->engine_sample_rate_hz >= 8000u && cfg->engine_sample_rate_hz <= 192000u)
+          ? cfg->engine_sample_rate_hz
+          : 48000u;
+  /* Enforce structurally zero render/replay path on loopback capture */
+  g_session.enable_playback =
+      (cfg->route_mode == SE_ROUTE_MIC_MONITOR) && (cfg->enable_playback != 0u);
+  g_session.max_recovery_attempts = std::min<uint32_t>(3u, cfg->max_recovery_attempts);
+  g_session.input_id = utf8_to_wide(cfg->input_device_id);
+  g_session.output_id = g_session.enable_playback ? utf8_to_wide(cfg->output_device_id)
+                                                  : std::wstring();
+  g_session.stop_requested.store(0u, std::memory_order_release);
+  g_session.state.store(SE_WIN_STATE_STARTING, std::memory_order_release);
+  g_session.last_hr.store(S_OK, std::memory_order_release);
+  g_session.bridge_ring.reset();
+
+  g_session.supervisor_thread = std::thread(supervisor_loop, &g_session);
+  return SE_OK;
+}
+
+SE_API int32_t se_win_stream_stop(void) {
+  std::lock_guard<std::mutex> lock(g_session.control_mutex);
+  g_session.stop_and_join();
+  return SE_OK;
+}
+
+SE_API int32_t se_win_stream_get_stats(SeWinStreamStats* out_stats) {
+  if (!out_stats) return SE_ERR_INVALID_ARG;
+  out_stats->state = g_session.state.load(std::memory_order_acquire);
+  out_stats->active_route_mode = g_session.route_mode;
+  out_stats->capture_sample_rate_hz = g_session.capture_sr.load(std::memory_order_relaxed);
+  out_stats->render_sample_rate_hz = g_session.render_sr.load(std::memory_order_relaxed);
+  out_stats->capture_period_frames = g_session.capture_period.load(std::memory_order_relaxed);
+  out_stats->render_period_frames = g_session.render_period.load(std::memory_order_relaxed);
+  out_stats->capture_used_v3 = g_session.capture_v3.load(std::memory_order_relaxed);
+  out_stats->render_used_v3 = g_session.render_v3.load(std::memory_order_relaxed);
+  out_stats->queue_overruns = g_session.bridge_ring.overrun_events();
+  out_stats->dropped_capture_frames = g_session.bridge_ring.dropped_frames();
+  out_stats->queue_underruns = g_session.bridge_ring.underrun_events();
+  out_stats->underrun_frames = g_session.bridge_ring.underrun_frames();
+  out_stats->recovery_attempts = g_session.recovery_attempts.load(std::memory_order_relaxed);
+  out_stats->last_hresult = g_session.last_hr.load(std::memory_order_acquire);
+  return SE_OK;
+}
+
 SE_API int32_t se_win_is_phase5_virtual_route_enabled(void) {
-  return 0; /* GATED per ADR-0001 */
+  return 0; /* STRICTLY GATED per ADR-0001 */
 }
 
 }  // extern "C"

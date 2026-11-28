@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../application/live_balance_controller.dart';
 import '../../application/recording_controller.dart';
+import '../../domain/models/live_engine_state.dart';
 import '../../domain/models/recording_models.dart';
 import '../theme/app_theme.dart';
 
@@ -27,7 +28,13 @@ class RecordingsScreen extends StatelessWidget {
         final caps = liveController.capabilities;
         final isRec = recordingController.isRecording;
         final isPaused = recordingController.isPaused;
-        final canRecordCurrentRoute = caps.wavRecordingTestSignal.supported;
+        final routeCap = switch (liveController.routeMode) {
+          LiveRouteMode.testSignal => caps.wavRecordingTestSignal,
+          LiveRouteMode.micMonitor => caps.wavRecordingMic,
+          LiveRouteMode.loopbackCaptureOnly => caps.loopbackCaptureOnly,
+          LiveRouteMode.windowsWholeComputerGated => caps.wholeComputerLiveProcessing,
+        };
+        final canRecordCurrentRoute = routeCap.supported;
 
         return ListView(
           padding: const EdgeInsets.all(20),
@@ -52,7 +59,7 @@ class RecordingsScreen extends StatelessWidget {
                   borderRadius: BorderRadius.circular(8),
                   border: Border.all(color: AppTheme.accentAmber),
                 ),
-                child: Text(caps.wavRecordingTestSignal.reason),
+                child: Text(routeCap.reason),
               ),
 
             if (recordingController.errorMessage != null)
@@ -132,10 +139,23 @@ class RecordingsScreen extends StatelessWidget {
                             onPressed: !canRecordCurrentRoute
                                 ? null
                                 : () {
+                                    final mode = liveController.routeMode;
+                                    final srcName = switch (mode) {
+                                      LiveRouteMode.testSignal =>
+                                          'Built-in Synthetic Test Signal (NOT Live Device)',
+                                      LiveRouteMode.loopbackCaptureOnly =>
+                                          liveController.selectedOutput?.name ?? 'Selected Output (Loopback)',
+                                      LiveRouteMode.micMonitor =>
+                                          liveController.selectedInput?.name ?? 'Selected Microphone',
+                                      LiveRouteMode.windowsWholeComputerGated => 'Gated',
+                                    };
+                                    final outName = mode == LiveRouteMode.loopbackCaptureOnly
+                                        ? 'None (Loopback Capture / Record Only)'
+                                        : (liveController.selectedOutput?.name ?? 'None');
                                     recordingController.startRecording(
-                                      routeMode: liveController.routeMode,
-                                      sourceDeviceName: liveController.selectedInput?.name ?? 'Built-in Test Signal',
-                                      outputDeviceName: liveController.selectedOutput?.name ?? 'None',
+                                      routeMode: mode,
+                                      sourceDeviceName: srcName,
+                                      outputDeviceName: outName,
                                       activeProfile: liveController.workingProfile,
                                     );
                                   },
