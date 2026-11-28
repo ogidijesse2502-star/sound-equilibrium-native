@@ -68,7 +68,29 @@ void test_phase1_room_analyzer_fft() {
   assert(se_analyzer_compute_spectrum(sine_1k.data(), kN, kSr, &snap) == SE_OK);
   assert(snap.valid == 1u);
   assert(snap.bin_count == SE_SPECTRUM_DISPLAY_BINS);
-  assert(std::fabs(snap.peak_tonal_freq_hz - 1000.0f) < 15.0f);
+  assert(std::fabs(snap.peak_tonal_freq_hz - 1000.0f) < 1.0f);
+
+  /* Frequency accuracy sweep: interpolated peak must be within 1 Hz across tones
+   * and common sample rates (bin spacing alone would be ~10-12 Hz). */
+  {
+    const uint32_t rates[] = {44100u, 48000u};
+    const float tones[] = {110.0f, 440.0f, 1000.0f, 3150.0f, 8000.0f};
+    for (const uint32_t sr : rates) {
+      for (const float tone : tones) {
+        std::vector<float> buf(kN);
+        for (uint32_t i = 0; i < kN; ++i) {
+          buf[i] = 0.3f * static_cast<float>(std::sin(2.0 * static_cast<double>(kPi) * tone *
+                                                        static_cast<double>(i) / static_cast<double>(sr)));
+        }
+        SeSpectrumSnapshot s2{};
+        assert(se_analyzer_compute_spectrum(buf.data(), kN, sr, &s2) == SE_OK);
+        if (std::fabs(s2.peak_tonal_freq_hz - tone) >= 1.0f) {
+          std::cerr << "tone " << tone << " Hz @ " << sr << " read " << s2.peak_tonal_freq_hz << "\n";
+        }
+        assert(std::fabs(s2.peak_tonal_freq_hz - tone) < 1.0f);
+      }
+    }
+  }
   assert(snap.peak_tonal_prominence_db > 30.0f);
   assert(snap.mid_band_rel_dbfs > snap.low_band_rel_dbfs + 20.0f);
   assert(snap.mid_band_rel_dbfs > snap.high_band_rel_dbfs + 20.0f);

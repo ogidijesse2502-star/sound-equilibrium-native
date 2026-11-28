@@ -172,8 +172,27 @@ class RoomAnalyzerFft {
       }
     }
     const double neigh_avg = (neigh_cnt > 0) ? (neigh_sum / static_cast<double>(neigh_cnt)) : -120.0;
-    out->peak_tonal_freq_hz = static_cast<float>(static_cast<double>(peak_k) * bin_hz);
-    out->peak_tonal_prominence_db = static_cast<float>(std::max(0.0, peak_db - neigh_avg));
+    /* Parabolic interpolation on the log-magnitude of the peak bin and its two
+     * neighbours. A Hann-windowed tone spreads over ~3 bins; without this the
+     * reported frequency is quantized to sample_rate/fft_size (about 11.7 Hz at
+     * 48 kHz / 4096) and 1 kHz would read as 996 Hz. Interpolation brings a
+     * steady tone within a fraction of a Hz. Skipped when a neighbour sits at the
+     * -120 dB floor (silence) or the parabola is not concave. */
+    double peak_freq_hz = static_cast<double>(peak_k) * bin_hz;
+    double peak_level_db = peak_db;
+    if (peak_k >= 2u && peak_k + 1u <= half_n) {
+      const double a = mag_db[peak_k - 1u];
+      const double b = mag_db[peak_k];
+      const double c = mag_db[peak_k + 1u];
+      const double denom = a - 2.0 * b + c;
+      if (a > -119.0 && c > -119.0 && denom < -1e-9) {
+        const double delta = std::max(-0.5, std::min(0.5, 0.5 * (a - c) / denom));
+        peak_freq_hz = (static_cast<double>(peak_k) + delta) * bin_hz;
+        peak_level_db = b - 0.25 * (a - c) * delta;
+      }
+    }
+    out->peak_tonal_freq_hz = static_cast<float>(peak_freq_hz);
+    out->peak_tonal_prominence_db = static_cast<float>(std::max(0.0, peak_level_db - neigh_avg));
     out->valid = 1u;
     return SE_OK;
   }
