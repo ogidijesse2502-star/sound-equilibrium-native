@@ -678,6 +678,432 @@ void test_phase4_recording_and_concurrency() {
             << "), distinct raw/processed taps & sidecar JSON verified\n";
 }
 
+/*
+ * Synthetic Long-Run Independent Capture/Render Clock-Drift Test (Linux Simulation Only):
+ * NOTE: This test verifies the portable ClockDriftController + StereoPullResampler +
+ * StereoStreamRing mathematics under simulated independent clocks; it does NOT
+ * verify Windows WASAPI hardware clocks or real physical USB/PCIe devices.
+ */
+void test_independent_clock_drift_long_run_synthetic() {
+  struct DriftScenario {
+    const char* name;
+    uint32_t nominal_cap_rate;
+    uint32_t nominal_ren_rate;
+    double capture_drift_ppm;    /* actual_cap = nominal_cap * (1 + ppm/1e6) */
+    double duration_sec;
+    bool expect_zero_xruns;
+    bool expect_overrun;
+    bool expect_underrun;
+  };
+
+  const DriftScenario scenarios[] = {
+      {"nominal_48k_plus_150ppm_120s", 48000u, 48000u, +150.0, 120.0, true, false, false},
+      {"nominal_48k_minus_150ppm_120s", 48000u, 48000u, -150.0, 120.0, true, false, false},
+      {"mismatched_44k1_to_48k_minus_80ppm_60s", 44100u, 48000u, -80.0, 60.0, true, false, false},
+      {"beyond_limit_plus_1500ppm_overrun", 48000u, 48000u, +1500.0, 340.0, false, true, false},
+      {"beyond_limit_minus_1500ppm_underrun", 48000u, 48000u, -1500.0, 40.0, false, false, true},
+  };
+
+  constexpr uint32_t kTargetFill = 1536u; /* 32 ms @ 48 kHz inside 16,384-frame (341.33 ms) ring */
+  constexpr double kStepSec = 0.005;      /* 5 ms simulation tick */
+
+  for (const auto& sc : scenarios) {
+    se::StereoStreamRing<16384> ring;
+    se::ClockDriftController ctrl;
+    se::StereoPullResampler pull_resamp;
+    se::StereoLinearResampler cap_src;
+
+    const uint32_t eng_rate = 48000u;
+    cap_src.configure(sc.nominal_cap_rate, eng_rate);
+    ctrl.configure(eng_rate, sc.nominal_ren_rate, kTargetFill);
+    pull_resamp.reset();
+
+    const double actual_cap_rate =
+        static_cast<double>(sc.nominal_cap_rate) * (1.0 + sc.capture_drift_ppm * 1e-6);
+    const double actual_ren_rate = static_cast<double>(sc.nominal_ren_rate);
+
+    double cap_acc = 0.0;
+    double ren_acc = 0.0;
+    uint64_t cap_sample_idx = 0u;
+    bool primed = false;
+    uint32_t min_fill_steady = 16384u;
+    uint32_t max_fill_steady = 0u;
+    double ctrl_timer = 0.0;
+
+    std::vector<float> cap_buf(2048u * 2u, 0.0f);
+    std::vector<float> cap_resamp_buf(2048u * 2u, 0.0f);
+    std::vector<float> ren_out_buf(2048u * 2u, 0.0f);
+
+    const uint32_t total_steps = static_cast<uint32_t>(sc.duration_sec / kStepSec);
+    for (uint32_t step = 0; step < total_steps; ++step) {
+      /* 1. Independent capture clock generates frames */
+      cap_acc += actual_cap_rate * kStepSec;
+      const uint32_t cap_frames = static_cast<uint32_t>(cap_acc);
+      cap_acc -= static_cast<double>(cap_frames);
+
+      for (uint32_t f = 0; f < cap_frames; ++f) {
+        const float v = 0.4f * std::sin(2.0f * static_cast<float>(M_PI) * 440.0f *
+                                        static_cast<float>(cap_sample_idx++) /
+                                        static_cast<float>(sc.nominal_cap_rate));
+        cap_buf[f * 2u + 0u] = v;
+        cap_buf[f * 2u + 1u] = v;
+      }
+
+      const float* push_src = cap_buf.data();
+      uint32_t push_frames = cap_frames;
+      if (!cap_src.is_passthrough()) {
+        push_frames = cap_src.process(cap_buf.data(), cap_frames, cap_resamp_buf.data(), 2048u);
+        push_src = cap_resamp_buf.data();
+      }
+      if (push_frames > 0u) {
+        (void)ring.push_interleaved(push_src, push_frames);
+      }
+
+      /* 2. Independent render clock consumes frames once pre-buffered */
+      if (!primed && ring.available_frames() >= kTargetFill) {
+        primed = true;
+      }
+      if (primed) {
+        ren_acc += actual_ren_rate * kStepSec;
+        const uint32_t ren_frames = static_cast<uint32_t>(ren_acc);
+        ren_acc -= static_cast<double>(ren_frames);
+        if (ren_frames > 0u) {
+          const double ratio = ctrl.effective_ratio();
+          (void)pull_resamp.pull_from_ring(ring, ratio, ren_out_buf.data(), ren_frames);
+        }
+
+        /* 3. Non-RT 20 ms drift controller update (no blocking device APIs) */
+        ctrl_timer += kStepSec;
+        if (ctrl_timer >= 0.020 - 1e-9) {
+          (void)ctrl.update_from_occupancy(ring.available_frames(), ctrl_timer);
+          ctrl_timer = 0.0;
+        }
+
+        /* Track steady-state fill after 5 s settling */
+        if (step * kStepSec >= 5.0) {
+          const uint32_t fill = ring.available_frames();
+          min_fill_steady = std::min(min_fill_steady, fill);
+          max_fill_steady = std::max(max_fill_steady, fill);
+        }
+      }
+    }
+
+    const float final_ppm = ctrl.applied_ppm();
+    assert(final_ppm >= -se::ClockDriftController::kDefaultMaxCorrectionPpm - 1e-3f);
+    assert(final_ppm <= se::ClockDriftController::kDefaultMaxCorrectionPpm + 1e-3f);
+
+    if (sc.expect_zero_xruns) {
+      assert(ring.overrun_events() == 0u);
+      assert(ring.dropped_frames() == 0u);
+      assert(ring.underrun_events() == 0u);
+      assert(ring.underrun_frames() == 0u);
+      assert(min_fill_steady >= 600u && max_fill_steady <= 2600u);
+      /* Applied ppm must track actual crystal drift within +/-25 ppm */
+      assert(std::fabs(final_ppm - static_cast<float>(sc.capture_drift_ppm)) < 25.0f);
+    }
+    if (sc.expect_overrun) {
+      assert(final_ppm > 499.0f); /* Saturated cleanly at +500 ppm bound */
+      assert(ring.overrun_events() > 0u);
+      assert(ring.dropped_frames() > 0u);
+    }
+    if (sc.expect_underrun) {
+      assert(final_ppm < -499.0f); /* Saturated cleanly at -500 ppm bound */
+      assert(ring.underrun_events() > 0u);
+      assert(ring.underrun_frames() > 0u);
+    }
+
+    std::cout << "[PASS] synthetic_clock_drift (" << sc.name
+              << "): steady_fill=[" << min_fill_steady << "," << max_fill_steady
+              << "]/16384 (target=" << kTargetFill << "), applied_ppm=" << final_ppm
+              << ", overruns=" << ring.overrun_events()
+              << " (dropped=" << ring.dropped_frames()
+              << "), underruns=" << ring.underrun_events()
+              << " (starved=" << ring.underrun_frames() << ")\n";
+  }
+
+  /* 3-thread concurrency check (TSan): capture + render pull-resampler + non-RT drift tick */
+  {
+    se::StereoStreamRing<16384> live_ring;
+    se::ClockDriftController live_ctrl;
+    live_ctrl.configure(48000u, 48000u, 1536u);
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> rendered_frames{0u};
+
+    std::thread cap_t([&]() {
+      std::vector<float> blk(256u * 2u, 0.2f);
+      while (!stop.load(std::memory_order_acquire)) {
+        (void)live_ring.push_interleaved(blk.data(), 256u);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+    });
+    std::thread ren_t([&]() {
+      se::StereoPullResampler pull;
+      std::vector<float> out(256u * 2u, 0.0f);
+      while (!stop.load(std::memory_order_acquire)) {
+        const double ratio = live_ctrl.effective_ratio();
+        const uint32_t ok = pull.pull_from_ring(live_ring, ratio, out.data(), 256u);
+        rendered_frames.fetch_add(ok, std::memory_order_relaxed);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+    });
+    std::thread ctrl_t([&]() {
+      while (!stop.load(std::memory_order_acquire)) {
+        (void)live_ctrl.update_from_occupancy(live_ring.available_frames(), 0.010);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+    });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    stop.store(true, std::memory_order_release);
+    cap_t.join();
+    ren_t.join();
+    ctrl_t.join();
+
+    const float ppm = live_ctrl.applied_ppm();
+    assert(std::isfinite(ppm));
+    assert(ppm >= -500.0f && ppm <= 500.0f);
+    assert(rendered_frames.load() > 0u);
+    std::cout << "[PASS] synthetic_clock_drift_3thread_tsan: rendered=" << rendered_frames.load()
+              << " frames, applied_ppm=" << ppm << " (race-free lock-free handoff)\n";
+  }
+}
+
+/*
+ * Phase 4 Correctness Verification:
+ * (A) Device loss with queued samples -> RT wait-free signal ONLY -> worker drains ALL
+ *     committed frames & self-finalizes valid WAV + .meta.json off-RT.
+ * (B) Queue overflow + slow writer falling behind RT producer -> RT never blocks,
+ *     exact frames_written + dropped_frames accounting, channel-aligned valid WAV.
+ * (C) Simulated disk write failure -> clean stop, recoverable partial WAV file with
+ *     patched headers & .meta.json reporting writeError + partialFilePreserved.
+ */
+void test_wav_finalization_device_loss_overflow_and_disk_failure() {
+  const std::string out_dir = "/tmp/se_phase4_fault_rec";
+  std::string mkdir_cmd = "mkdir -p " + out_dir;
+  assert(std::system(mkdir_cmd.c_str()) == 0);
+
+  auto verify_wav_strict = [](const std::string& path, uint32_t expected_block_align,
+                              uint32_t& out_data_bytes) {
+    std::ifstream ifs(path, std::ios::binary);
+    assert(ifs.is_open());
+    std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(ifs)),
+                               std::istreambuf_iterator<char>());
+    assert(bytes.size() >= 44u);
+    assert(std::memcmp(bytes.data(), "RIFF", 4) == 0);
+    assert(std::memcmp(bytes.data() + 8, "WAVE", 4) == 0);
+    assert(std::memcmp(bytes.data() + 36, "data", 4) == 0);
+    const uint32_t riff_sz = static_cast<uint32_t>(bytes[4]) |
+                             (static_cast<uint32_t>(bytes[5]) << 8) |
+                             (static_cast<uint32_t>(bytes[6]) << 16) |
+                             (static_cast<uint32_t>(bytes[7]) << 24);
+    const uint32_t data_sz = static_cast<uint32_t>(bytes[40]) |
+                             (static_cast<uint32_t>(bytes[41]) << 8) |
+                             (static_cast<uint32_t>(bytes[42]) << 16) |
+                             (static_cast<uint32_t>(bytes[43]) << 24);
+    assert(riff_sz == 36u + data_sz);
+    assert(44u + data_sz == bytes.size());
+    assert((data_sz % expected_block_align) == 0u);
+    out_data_bytes = data_sz;
+  };
+
+  auto read_text = [](const std::string& path) -> std::string {
+    std::ifstream ifs(path);
+    assert(ifs.is_open());
+    return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+  };
+
+  std::vector<float> in(256, 0.25f), out(256, 0.0f);
+
+  /* --- Subtest A: Device loss with queued samples (wait-free RT signal only) --- */
+  {
+    SeAudioEngine* eng = se_audio_engine_create(48000, 2, 128);
+    assert(eng != nullptr);
+    /* Slow writer slightly (10 ms/chunk) so queued samples remain in ring at disconnect */
+    se_recorder_set_test_faults(eng, 10u, 0u, 0u);
+
+    SeRecordingRequest req{};
+    req.output_dir = out_dir.c_str();
+    req.base_filename = "case_a_device_loss";
+    req.track_selection = SE_REC_TRACK_PAIRED;
+    req.sample_format = SE_REC_FORMAT_PCM16;
+    req.route_mode = SE_ROUTE_MIC_MONITOR;
+    req.source_device_name = "USB Mic (Simulated Disconnect)";
+    req.output_device_name = "None";
+    req.profile_id = "factory-music-natural";
+    req.profile_name = "Music / Natural";
+
+    assert(se_recorder_start(eng, &req) == SE_OK);
+
+    /* Producer pushes 40 blocks (5,120 frames) rapidly so frames queue up in rings */
+    constexpr uint32_t kTotalFrames = 40u * 128u;
+    for (uint32_t b = 0; b < 40u; ++b) {
+      se_audio_engine_process_block(eng, in.data(), out.data(), 128);
+    }
+
+    /* RT callback signals device disconnect wait-free (NO se_recorder_stop() yet!) */
+    const auto t0 = std::chrono::steady_clock::now();
+    se_recorder_signal_interrupted_rt(eng, SE_REC_INTERRUPT_DEVICE_LOST);
+    const auto rt_signal_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                  std::chrono::steady_clock::now() - t0)
+                                  .count();
+    assert(rt_signal_us < 1000); /* Wait-free atomic store */
+
+    /* Worker thread must drain ALL queued frames and self-finalize off-RT */
+    SeRecordingStatus st{};
+    for (int i = 0; i < 200; ++i) {
+      assert(se_recorder_get_status(eng, &st) == SE_OK);
+      if (st.finalized == 1u && st.active == 0u) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    assert(st.finalized == 1u);
+    assert(st.active == 0u);
+    assert(st.interrupt_code == SE_REC_INTERRUPT_DEVICE_LOST);
+    assert(st.frames_written == kTotalFrames);
+    assert(st.dropped_frames == 0u);
+    assert(st.queue_overflows == 0u);
+    assert(st.write_error == 0u);
+
+    /* Subsequent supervisor stop() must be a safe idempotent join */
+    assert(se_recorder_stop(eng, "audio_device_disconnected") == SE_OK);
+    se_audio_engine_destroy(eng);
+
+    uint32_t raw_bytes = 0, proc_bytes = 0;
+    verify_wav_strict(out_dir + "/case_a_device_loss_raw.wav", 4u, raw_bytes);
+    verify_wav_strict(out_dir + "/case_a_device_loss_processed.wav", 4u, proc_bytes);
+    assert(raw_bytes == kTotalFrames * 4u);
+    assert(proc_bytes == kTotalFrames * 4u);
+
+    const std::string meta = read_text(out_dir + "/case_a_device_loss.meta.json");
+    assert(meta.find("\"interruptedReason\": \"audio_device_disconnected\"") != std::string::npos);
+    assert(meta.find("\"droppedFrames\": 0") != std::string::npos);
+    assert(meta.find("\"writeError\": false") != std::string::npos);
+
+    std::cout << "[PASS] wav_finalization_case_a_device_loss: wait-free RT signal ("
+              << rt_signal_us << " us) -> worker drained all " << kTotalFrames
+              << " queued frames & finalized paired WAV + .meta.json\n";
+  }
+
+  /* --- Subtest B: Queue overflow + slow writer falling behind RT producer --- */
+  {
+    SeAudioEngine* eng = se_audio_engine_create(48000, 2, 128);
+    assert(eng != nullptr);
+    /* Tiny 256-frame ring + slow 20 ms writer per chunk to deterministically trigger overflow */
+    se_recorder_set_test_faults(eng, 20u, 0u, 256u);
+
+    SeRecordingRequest req{};
+    req.output_dir = out_dir.c_str();
+    req.base_filename = "case_b_overflow_slow_writer";
+    req.track_selection = SE_REC_TRACK_PROCESSED;
+    req.sample_format = SE_REC_FORMAT_PCM16;
+    req.route_mode = SE_ROUTE_MIC_MONITOR;
+    req.source_device_name = "USB Mic";
+    req.output_device_name = "None";
+    req.profile_id = "factory-speech-podcast";
+    req.profile_name = "Speech / Podcast";
+
+    assert(se_recorder_start(eng, &req) == SE_OK);
+
+    /* Pump 40 blocks (5,120 frames) continuously without sleeping — RT must NEVER block */
+    constexpr uint32_t kTotalFrames = 40u * 128u;
+    int64_t max_block_us = 0;
+    for (uint32_t b = 0; b < 40u; ++b) {
+      const auto tb0 = std::chrono::steady_clock::now();
+      se_audio_engine_process_block(eng, in.data(), out.data(), 128);
+      const auto dt = std::chrono::duration_cast<std::chrono::microseconds>(
+                          std::chrono::steady_clock::now() - tb0)
+                          .count();
+      if (dt > max_block_us) max_block_us = dt;
+    }
+    /* RT blocks must stay far below the 20 ms (20,000 us) slow writer delay */
+    assert(max_block_us < 10000);
+
+    assert(se_recorder_stop(eng, nullptr) == SE_OK);
+    SeRecordingStatus st{};
+    assert(se_recorder_get_status(eng, &st) == SE_OK);
+    assert(st.finalized == 1u);
+    assert(st.active == 0u);
+    assert(st.queue_overflows > 0u);
+    assert(st.dropped_frames > 0u);
+    assert(st.frames_written > 0u);
+    /* Exact lossless accounting: every produced frame is either written or reported dropped */
+    assert(st.frames_written + st.dropped_frames == kTotalFrames);
+    se_audio_engine_destroy(eng);
+
+    uint32_t proc_bytes = 0;
+    verify_wav_strict(out_dir + "/case_b_overflow_slow_writer_processed.wav", 4u, proc_bytes);
+    assert(proc_bytes == st.frames_written * 4u);
+
+    const std::string meta = read_text(out_dir + "/case_b_overflow_slow_writer.meta.json");
+    assert(meta.find("\"droppedFrames\": " + std::to_string(st.dropped_frames)) != std::string::npos);
+    assert(meta.find("\"queueOverflows\": " + std::to_string(st.queue_overflows)) != std::string::npos);
+
+    std::cout << "[PASS] wav_finalization_case_b_overflow_slow_writer: written="
+              << st.frames_written << ", dropped=" << st.dropped_frames
+              << ", overflows=" << st.queue_overflows
+              << " (sum=" << (st.frames_written + st.dropped_frames)
+              << "/" << kTotalFrames << ", max_rt_block=" << max_block_us
+              << " us), whole-frame aligned valid WAV\n";
+  }
+
+  /* --- Subtest C: Disk write failure preserving a recoverable partial WAV file --- */
+  {
+    SeAudioEngine* eng = se_audio_engine_create(48000, 2, 128);
+    assert(eng != nullptr);
+    /* Fail disk writes after 8,192 bytes (2,048 stereo PCM16 frames) */
+    se_recorder_set_test_faults(eng, 0u, 8192u, 0u);
+
+    SeRecordingRequest req{};
+    req.output_dir = out_dir.c_str();
+    req.base_filename = "case_c_disk_full";
+    req.track_selection = SE_REC_TRACK_PROCESSED;
+    req.sample_format = SE_REC_FORMAT_PCM16;
+    req.route_mode = SE_ROUTE_LOOPBACK_CAPTURE_ONLY;
+    req.source_device_name = "Speakers (Loopback Capture Only)";
+    req.output_device_name = "None";
+    req.profile_id = "factory-movie-dialogue";
+    req.profile_name = "Movie / Dialogue";
+
+    assert(se_recorder_start(eng, &req) == SE_OK);
+
+    /* Push 48 blocks (6,144 frames = 24,576 PCM16 bytes > 8,192 byte disk limit) */
+    for (uint32_t b = 0; b < 48u; ++b) {
+      se_audio_engine_process_block(eng, in.data(), out.data(), 128);
+    }
+
+    SeRecordingStatus st{};
+    for (int i = 0; i < 200; ++i) {
+      assert(se_recorder_get_status(eng, &st) == SE_OK);
+      if (st.finalized == 1u && st.active == 0u) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    assert(st.finalized == 1u);
+    assert(st.active == 0u);
+    assert(st.write_error == 1u);
+    assert(st.last_error == SE_ERR_IO);
+    assert(st.partial_file_preserved == 1u);
+    assert(st.interrupt_code == SE_REC_INTERRUPT_DISK_WRITE_ERROR);
+    assert(st.frames_written == 2048u);
+    assert(st.dropped_frames > 0u);
+
+    assert(se_recorder_stop(eng, nullptr) == SE_OK);
+    se_audio_engine_destroy(eng);
+
+    uint32_t proc_bytes = 0;
+    verify_wav_strict(out_dir + "/case_c_disk_full_processed.wav", 4u, proc_bytes);
+    assert(proc_bytes == 8192u);
+
+    const std::string meta = read_text(out_dir + "/case_c_disk_full.meta.json");
+    assert(meta.find("\"writeError\": true") != std::string::npos);
+    assert(meta.find("\"partialFilePreserved\": true") != std::string::npos);
+    assert(meta.find("\"interruptedReason\": \"disk_write_error\"") != std::string::npos);
+
+    std::cout << "[PASS] wav_finalization_case_c_disk_failure: preserved recoverable partial WAV ("
+              << st.frames_written << " frames / " << proc_bytes
+              << " data bytes, dropped=" << st.dropped_frames
+              << "), writeError=true, partialFilePreserved=true\n";
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -690,8 +1116,10 @@ int main() {
   test_phase2_leveler_room_noise_vs_gate();
   test_phase2_combined_eq_comp_limiter_ac_chain();
   test_stream_bridge_formats_resampler_and_ring();
+  test_independent_clock_drift_long_run_synthetic();
   test_phase3_factory_profiles();
   test_phase4_recording_and_concurrency();
+  test_wav_finalization_device_loss_overflow_and_disk_failure();
   std::cout << "ALL PHASES 1-4 NATIVE ENGINE TESTS PASSED\n";
   return 0;
 }

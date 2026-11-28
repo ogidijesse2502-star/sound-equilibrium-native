@@ -181,13 +181,24 @@ typedef struct SeRecordingRequest {
   const char* profile_name;
 } SeRecordingRequest;
 
+typedef enum SeRecInterruptCode {
+  SE_REC_INTERRUPT_NONE = 0,
+  SE_REC_INTERRUPT_DEVICE_LOST = 1,
+  SE_REC_INTERRUPT_STREAM_STOPPED = 2,
+  SE_REC_INTERRUPT_DISK_WRITE_ERROR = 3
+} SeRecInterruptCode;
+
 typedef struct SeRecordingStatus {
   uint32_t active;
   uint32_t paused;
+  uint32_t finalized;
   uint32_t dropped_frames;
   uint32_t queue_overflows;
   uint32_t input_clipped;
   uint32_t output_clipped;
+  uint32_t write_error;
+  uint32_t partial_file_preserved;
+  uint32_t interrupt_code;                  /* SeRecInterruptCode */
   uint64_t frames_written;
   double elapsed_seconds;
   int32_t last_error;
@@ -240,7 +251,14 @@ SE_API int32_t se_recorder_start(SeAudioEngine* engine, const SeRecordingRequest
 SE_API int32_t se_recorder_pause(SeAudioEngine* engine);
 SE_API int32_t se_recorder_resume(SeAudioEngine* engine);
 SE_API int32_t se_recorder_stop(SeAudioEngine* engine, const char* interruption_reason);
+/* Wait-free RT-safe signal: tells worker thread to drain committed frames & self-finalize */
+SE_API void se_recorder_signal_interrupted_rt(SeAudioEngine* engine, uint32_t interrupt_code);
 SE_API int32_t se_recorder_get_status(const SeAudioEngine* engine, SeRecordingStatus* out_status);
+/* Deterministic fault-injection hook for automated testing (all 0 = normal production mode) */
+SE_API void se_recorder_set_test_faults(SeAudioEngine* engine,
+                                        uint32_t writer_delay_ms,
+                                        uint64_t fail_after_data_bytes,
+                                        uint32_t ring_capacity_frames);
 
 /* Built-in test signal generator (Phase 2 verification & headless tests) */
 SE_API int32_t se_audio_engine_start_test_signal(SeAudioEngine* engine);

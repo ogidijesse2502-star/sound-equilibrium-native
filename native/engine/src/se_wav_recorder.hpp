@@ -11,6 +11,7 @@
 #include <ctime>
 #include <fstream>
 #include <iomanip>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -26,21 +27,56 @@ namespace se {
  * Phase 4 Non-Blocking Local WAV PCM Recording Pipeline:
  * - RT audio callback taps raw and/or processed float32 frames into bounded
  *   wait-free SPSC rings (ZERO mutexes, ZERO allocations, ZERO disk I/O in RT).
- * - Dedicated worker thread drains SPSC rings, converts to PCM16/PCM24/Float32,
- *   writes valid RIFF/WAVE files, periodically patches RIFF/data headers (~1 s)
- *   for crash-recoverable finalization, and emits <base>.meta.json sidecar.
+ * - Whole-frame pushes guarantee channel alignment is never corrupted on overflow.
+ * - On capture stop or device disconnect, the RT thread calls ONLY wait-free
+ *   signal_interrupted_rt(reason_code). The background writer thread drains all
+ *   committed frames, patches RIFF/WAVE headers, closes files, and writes
+ *   <base>.meta.json (including interruption reason, dropped frames, overflows,
+ *   and write-error / partial-file preservation status).
+ * - On disk write failure (e.g. disk full), the writer stops accepting new frames,
+ *   patches WAV headers to the exact byte count committed prior to failure so a
+ *   valid playable partial WAV is preserved whenever possible, and records the
+ *   failure in .meta.json.
  */
 class WavRecorder {
+  static_assert(std::atomic<uint32_t>::is_always_lock_free,
+                "WavRecorder RT atomics must be always lock-free");
+
  public:
   WavRecorder(uint32_t sample_rate_hz, uint32_t channels)
       : sample_rate_(sample_rate_hz),
         channels_(channels),
-        /* ~2 seconds of float32 stereo headroom per bounded SPSC queue */
-        raw_ring_(sample_rate_hz * channels * 2u),
-        proc_ring_(sample_rate_hz * channels * 2u) {}
+        /* Default: ~2.0 seconds of float32 headroom per bounded SPSC queue */
+        default_ring_samples_(sample_rate_hz * channels * 2u),
+        raw_ring_(std::make_unique<SpscRing<float>>(default_ring_samples_)),
+        proc_ring_(std::make_unique<SpscRing<float>>(default_ring_samples_)) {}
 
   ~WavRecorder() {
     stop("engine_destroyed");
+  }
+
+  /* Test-only deterministic fault injection (0 = disabled in production). */
+  void set_test_faults(uint32_t writer_delay_ms,
+                       uint64_t fail_after_data_bytes,
+                       uint32_t ring_capacity_frames) {
+    std::lock_guard<std::mutex> lock(control_mutex_);
+    test_writer_delay_ms_.store(writer_delay_ms, std::memory_order_relaxed);
+    test_fail_after_bytes_.store(fail_after_data_bytes, std::memory_order_relaxed);
+    test_ring_capacity_frames_ = ring_capacity_frames;
+  }
+
+  /*
+   * Wait-free RT-safe disconnect / stop signal.
+   * Safe to invoke from real-time audio callbacks (ZERO locks, ZERO I/O, ZERO wait).
+   * The background writer thread observes this atomic, drains all committed
+   * samples still in the rings, and performs WAV + .meta.json finalization.
+   */
+  void signal_interrupted_rt(uint32_t interrupt_code) noexcept {
+    if (interrupt_code == SE_REC_INTERRUPT_NONE) return;
+    accepting_rt_.store(0u, std::memory_order_release);
+    uint32_t expected = SE_REC_INTERRUPT_NONE;
+    (void)interrupt_code_.compare_exchange_strong(
+        expected, interrupt_code, std::memory_order_acq_rel, std::memory_order_relaxed);
   }
 
   /* Wait-free RT tap called inside se_audio_engine_process_block(). */
@@ -49,43 +85,63 @@ class WavRecorder {
                     uint32_t frame_count,
                     uint32_t in_clip,
                     uint32_t out_clip) noexcept {
-    if (active_.load(std::memory_order_acquire) == 0u ||
-        paused_.load(std::memory_order_acquire) != 0u) {
+    if (accepting_rt_.load(std::memory_order_acquire) == 0u ||
+        paused_.load(std::memory_order_acquire) != 0u ||
+        frame_count == 0u) {
       return;
     }
 
     if (in_clip != 0u) input_clipped_.store(1u, std::memory_order_relaxed);
     if (out_clip != 0u) output_clipped_.store(1u, std::memory_order_relaxed);
 
-    const uint32_t samples = frame_count * channels_;
     const uint32_t sel = track_selection_.load(std::memory_order_relaxed);
 
-    if (sel == SE_REC_TRACK_RAW || sel == SE_REC_TRACK_PAIRED) {
-      const uint32_t pushed = raw_ring_.push(raw_in, samples);
-      if (pushed < samples) {
-        const uint32_t lost_frames = (samples - pushed) / channels_;
-        dropped_frames_.fetch_add(lost_frames, std::memory_order_relaxed);
+    auto push_whole_frames = [&](SpscRing<float>& ring, const float* src) noexcept {
+      if (!src) return;
+      const uint32_t avail_frames = ring.available_write() / channels_;
+      const uint32_t frames_to_push = (frame_count < avail_frames) ? frame_count : avail_frames;
+      if (frames_to_push > 0u) {
+        (void)ring.push(src, frames_to_push * channels_);
+      }
+      if (frames_to_push < frame_count) {
+        const uint32_t lost = frame_count - frames_to_push;
+        dropped_frames_.fetch_add(lost, std::memory_order_relaxed);
         queue_overflows_.fetch_add(1u, std::memory_order_relaxed);
       }
+    };
+
+    if (sel == SE_REC_TRACK_RAW || sel == SE_REC_TRACK_PAIRED) {
+      push_whole_frames(*raw_ring_, raw_in);
     }
     if (sel == SE_REC_TRACK_PROCESSED || sel == SE_REC_TRACK_PAIRED) {
-      const uint32_t pushed = proc_ring_.push(proc_out, samples);
-      if (pushed < samples) {
-        const uint32_t lost_frames = (samples - pushed) / channels_;
-        dropped_frames_.fetch_add(lost_frames, std::memory_order_relaxed);
-        queue_overflows_.fetch_add(1u, std::memory_order_relaxed);
-      }
+      push_whole_frames(*proc_ring_, proc_out);
     }
   }
 
   int32_t start(const SeRecordingRequest& req, const SeDspConfig& profile_snapshot) {
     std::lock_guard<std::mutex> lock(control_mutex_);
-    if (active_.load(std::memory_order_acquire) != 0u) {
-      return SE_ERR_INVALID_STATE;
+
+    /* Join any prior worker that self-finalized after an RT interrupt */
+    if (worker_thread_.joinable()) {
+      if (active_.load(std::memory_order_acquire) != 0u) {
+        return SE_ERR_INVALID_STATE;
+      }
+      worker_thread_.join();
     }
+
     if (!req.output_dir || !req.base_filename ||
         req.output_dir[0] == '\0' || req.base_filename[0] == '\0') {
       return SE_ERR_INVALID_ARG;
+    }
+
+    /* Reallocate rings only off-RT before streaming starts if test override was set */
+    const uint32_t target_samples = (test_ring_capacity_frames_ > 0u)
+                                        ? (test_ring_capacity_frames_ * channels_)
+                                        : default_ring_samples_;
+    if (raw_ring_->capacity() < target_samples ||
+        (test_ring_capacity_frames_ > 0u && raw_ring_->capacity() != next_pow2_pub(target_samples))) {
+      raw_ring_ = std::make_unique<SpscRing<float>>(target_samples);
+      proc_ring_ = std::make_unique<SpscRing<float>>(target_samples);
     }
 
     meta_ = SessionMeta{};
@@ -129,19 +185,27 @@ class WavRecorder {
       }
     }
 
-    raw_ring_.clear();
-    proc_ring_.clear();
+    raw_ring_->clear();
+    proc_ring_->clear();
     dropped_frames_.store(0u, std::memory_order_relaxed);
     queue_overflows_.store(0u, std::memory_order_relaxed);
     input_clipped_.store(0u, std::memory_order_relaxed);
     output_clipped_.store(0u, std::memory_order_relaxed);
+    write_error_.store(0u, std::memory_order_relaxed);
+    partial_file_preserved_.store(0u, std::memory_order_relaxed);
+    finalized_.store(0u, std::memory_order_relaxed);
     frames_written_raw_.store(0u, std::memory_order_relaxed);
     frames_written_proc_.store(0u, std::memory_order_relaxed);
+    bytes_written_total_ = 0u;
     last_error_.store(SE_OK, std::memory_order_relaxed);
+    interrupt_code_.store(SE_REC_INTERRUPT_NONE, std::memory_order_release);
+    explicit_stop_reason_.clear();
+
     track_selection_.store(req.track_selection, std::memory_order_relaxed);
     paused_.store(0u, std::memory_order_release);
     worker_stop_.store(false, std::memory_order_release);
     active_.store(1u, std::memory_order_release);
+    accepting_rt_.store(1u, std::memory_order_release);
 
     worker_thread_ = std::thread(&WavRecorder::worker_loop, this);
     return SE_OK;
@@ -161,38 +225,23 @@ class WavRecorder {
 
   int32_t stop(const char* interruption_reason) {
     std::lock_guard<std::mutex> lock(control_mutex_);
-    if (active_.load(std::memory_order_acquire) == 0u) {
+    if (!worker_thread_.joinable() && active_.load(std::memory_order_acquire) == 0u) {
       return SE_OK;
     }
 
-    /* Stop RT taps first, then let worker drain all remaining buffered frames. */
-    active_.store(0u, std::memory_order_release);
+    if (interruption_reason && interruption_reason[0] != '\0') {
+      std::lock_guard<std::mutex> rlock(reason_mutex_);
+      if (explicit_stop_reason_.empty()) {
+        explicit_stop_reason_ = interruption_reason;
+      }
+    }
+
+    /* Stop RT taps first, then signal worker to drain & finalize on its own thread. */
+    accepting_rt_.store(0u, std::memory_order_release);
     worker_stop_.store(true, std::memory_order_release);
     if (worker_thread_.joinable()) {
       worker_thread_.join();
     }
-
-    meta_.ended_utc = utc_iso_now();
-    meta_.interruption_reason = interruption_reason ? interruption_reason : "";
-
-    /* Finalize exact WAV RIFF/data headers */
-    const uint32_t bps = bytes_per_sample(meta_.sample_format);
-    if (raw_file_) {
-      const uint32_t data_bytes = static_cast<uint32_t>(
-          frames_written_raw_.load(std::memory_order_relaxed) * channels_ * bps);
-      patch_wav_header(raw_file_, data_bytes);
-      std::fclose(raw_file_);
-      raw_file_ = nullptr;
-    }
-    if (proc_file_) {
-      const uint32_t data_bytes = static_cast<uint32_t>(
-          frames_written_proc_.load(std::memory_order_relaxed) * channels_ * bps);
-      patch_wav_header(proc_file_, data_bytes);
-      std::fclose(proc_file_);
-      proc_file_ = nullptr;
-    }
-
-    write_sidecar_json();
     paused_.store(0u, std::memory_order_release);
     return SE_OK;
   }
@@ -201,10 +250,14 @@ class WavRecorder {
     if (!out) return;
     out->active = active_.load(std::memory_order_acquire);
     out->paused = paused_.load(std::memory_order_acquire);
+    out->finalized = finalized_.load(std::memory_order_acquire);
     out->dropped_frames = dropped_frames_.load(std::memory_order_relaxed);
     out->queue_overflows = queue_overflows_.load(std::memory_order_relaxed);
     out->input_clipped = input_clipped_.load(std::memory_order_relaxed);
     out->output_clipped = output_clipped_.load(std::memory_order_relaxed);
+    out->write_error = write_error_.load(std::memory_order_relaxed);
+    out->partial_file_preserved = partial_file_preserved_.load(std::memory_order_relaxed);
+    out->interrupt_code = interrupt_code_.load(std::memory_order_acquire);
     const uint32_t sel = track_selection_.load(std::memory_order_relaxed);
     const uint64_t f = (sel == SE_REC_TRACK_RAW)
                            ? frames_written_raw_.load(std::memory_order_relaxed)
@@ -244,10 +297,17 @@ class WavRecorder {
     std::string interruption_reason;
   };
 
+  static uint32_t next_pow2_pub(uint32_t n) noexcept {
+    uint32_t p = 1u;
+    if (n < 64u) n = 64u;
+    while (p < n && p < 0x80000000u) p <<= 1u;
+    return p;
+  }
+
   static uint32_t bytes_per_sample(uint32_t fmt) noexcept {
     if (fmt == SE_REC_FORMAT_PCM16) return 2u;
     if (fmt == SE_REC_FORMAT_FLOAT32) return 4u;
-    return 3u; /* PCM24 default */
+    return 3u;
   }
 
   static std::string sanitize_filename(const char* raw) {
@@ -303,7 +363,7 @@ class WavRecorder {
   }
 
   bool write_wav_header(std::FILE* f, uint32_t data_bytes, uint32_t fmt) const {
-    const uint16_t audio_fmt = (fmt == SE_REC_FORMAT_FLOAT32) ? 3u : 1u; /* IEEE_FLOAT or PCM */
+    const uint16_t audio_fmt = (fmt == SE_REC_FORMAT_FLOAT32) ? 3u : 1u;
     const uint16_t bps = static_cast<uint16_t>(bytes_per_sample(fmt));
     const uint16_t bits = static_cast<uint16_t>(bps * 8u);
     const uint16_t block_align = static_cast<uint16_t>(channels_ * bps);
@@ -326,79 +386,200 @@ class WavRecorder {
     return std::fwrite(hdr, 1, sizeof(hdr), f) == sizeof(hdr);
   }
 
-  void patch_wav_header(std::FILE* f, uint32_t data_bytes) const {
-    if (!f) return;
+  bool patch_wav_header(std::FILE* f, uint32_t data_bytes) const {
+    if (!f) return false;
     std::fflush(f);
     const long pos = std::ftell(f);
     uint8_t riff_sz[4];
     uint8_t data_sz[4];
     put_u32_le(riff_sz, 36u + data_bytes);
     put_u32_le(data_sz, data_bytes);
-    if (std::fseek(f, 4, SEEK_SET) == 0) {
-      std::fwrite(riff_sz, 1, 4, f);
-    }
-    if (std::fseek(f, 40, SEEK_SET) == 0) {
-      std::fwrite(data_sz, 1, 4, f);
-    }
+    bool ok = true;
+    if (std::fseek(f, 4, SEEK_SET) != 0 || std::fwrite(riff_sz, 1, 4, f) != 4) ok = false;
+    if (std::fseek(f, 40, SEEK_SET) != 0 || std::fwrite(data_sz, 1, 4, f) != 4) ok = false;
     if (pos >= 44) {
       std::fseek(f, pos, SEEK_SET);
     }
-    std::fflush(f);
+    if (std::fflush(f) != 0) ok = false;
+    return ok;
   }
 
-  bool write_samples(std::FILE* f,
-                     const float* src,
-                     uint32_t sample_count,
-                     uint32_t fmt,
-                     std::vector<uint8_t>& scratch) {
+  /*
+   * Writes whole frames; if a simulated/real disk write failure triggers mid-chunk,
+   * writes only complete frames within the remaining writable budget (never leaving
+   * an odd partial frame) and returns false so the worker finalizes cleanly.
+   */
+  bool write_samples_atomic_frames(std::FILE* f,
+                                   const float* src,
+                                   uint32_t frame_count,
+                                   uint32_t fmt,
+                                   std::vector<uint8_t>& scratch,
+                                   uint32_t& out_frames_committed) {
+    out_frames_committed = 0u;
+    if (!f || frame_count == 0u) return true;
+
     const uint32_t bps = bytes_per_sample(fmt);
-    scratch.resize(static_cast<size_t>(sample_count) * bps);
-    if (fmt == SE_REC_FORMAT_FLOAT32) {
-      std::memcpy(scratch.data(), src, sample_count * sizeof(float));
-    } else if (fmt == SE_REC_FORMAT_PCM16) {
-      for (uint32_t i = 0; i < sample_count; ++i) {
-        const float clamped = std::max(-1.0f, std::min(1.0f, src[i]));
-        const int16_t s = static_cast<int16_t>(std::lrintf(clamped * 32767.0f));
-        scratch[i * 2 + 0] = static_cast<uint8_t>(s & 0xFF);
-        scratch[i * 2 + 1] = static_cast<uint8_t>((s >> 8) & 0xFF);
+    const uint32_t frame_bytes = channels_ * bps;
+    const uint64_t fail_limit = test_fail_after_bytes_.load(std::memory_order_relaxed);
+
+    uint32_t frames_to_write = frame_count;
+    bool hit_simulated_limit = false;
+    if (fail_limit > 0u) {
+      if (bytes_written_total_ >= fail_limit) {
+        return false;
       }
-    } else {
-      /* PCM24 little-endian */
-      for (uint32_t i = 0; i < sample_count; ++i) {
-        const float clamped = std::max(-1.0f, std::min(1.0f, src[i]));
-        int32_t s = static_cast<int32_t>(std::lrintf(clamped * 8388607.0f));
-        s = std::max(-8388608, std::min(8388607, s));
-        scratch[i * 3 + 0] = static_cast<uint8_t>(s & 0xFF);
-        scratch[i * 3 + 1] = static_cast<uint8_t>((s >> 8) & 0xFF);
-        scratch[i * 3 + 2] = static_cast<uint8_t>((s >> 16) & 0xFF);
+      const uint64_t remaining_bytes = fail_limit - bytes_written_total_;
+      const uint32_t max_frames = static_cast<uint32_t>(remaining_bytes / frame_bytes);
+      if (max_frames < frames_to_write) {
+        frames_to_write = max_frames;
+        hit_simulated_limit = true;
       }
     }
-    return std::fwrite(scratch.data(), 1, scratch.size(), f) == scratch.size();
+
+    if (frames_to_write > 0u) {
+      const uint32_t sample_count = frames_to_write * channels_;
+      scratch.resize(static_cast<size_t>(sample_count) * bps);
+      if (fmt == SE_REC_FORMAT_FLOAT32) {
+        std::memcpy(scratch.data(), src, sample_count * sizeof(float));
+      } else if (fmt == SE_REC_FORMAT_PCM16) {
+        for (uint32_t i = 0; i < sample_count; ++i) {
+          const float clamped = std::max(-1.0f, std::min(1.0f, src[i]));
+          const int16_t s = static_cast<int16_t>(std::lrintf(clamped * 32767.0f));
+          scratch[i * 2 + 0] = static_cast<uint8_t>(s & 0xFF);
+          scratch[i * 2 + 1] = static_cast<uint8_t>((s >> 8) & 0xFF);
+        }
+      } else {
+        for (uint32_t i = 0; i < sample_count; ++i) {
+          const float clamped = std::max(-1.0f, std::min(1.0f, src[i]));
+          int32_t s = static_cast<int32_t>(std::lrintf(clamped * 8388607.0f));
+          s = std::max(-8388608, std::min(8388607, s));
+          scratch[i * 3 + 0] = static_cast<uint8_t>(s & 0xFF);
+          scratch[i * 3 + 1] = static_cast<uint8_t>((s >> 8) & 0xFF);
+          scratch[i * 3 + 2] = static_cast<uint8_t>((s >> 16) & 0xFF);
+        }
+      }
+      const size_t wrote = std::fwrite(scratch.data(), 1, scratch.size(), f);
+      const uint32_t complete_frames = static_cast<uint32_t>(wrote / frame_bytes);
+      out_frames_committed = complete_frames;
+      bytes_written_total_ += static_cast<uint64_t>(complete_frames) * frame_bytes;
+      if (wrote != scratch.size()) {
+        return false;
+      }
+    }
+
+    return !hit_simulated_limit;
+  }
+
+  std::string resolve_interruption_reason() const {
+    {
+      std::lock_guard<std::mutex> rlock(reason_mutex_);
+      if (!explicit_stop_reason_.empty()) return explicit_stop_reason_;
+    }
+    const uint32_t code = interrupt_code_.load(std::memory_order_acquire);
+    if (code == SE_REC_INTERRUPT_DEVICE_LOST) return "audio_device_disconnected";
+    if (code == SE_REC_INTERRUPT_STREAM_STOPPED) return "audio_stream_stopped";
+    if (code == SE_REC_INTERRUPT_DISK_WRITE_ERROR) return "disk_write_error";
+    return "";
+  }
+
+  /* Executed strictly on the background writer thread — NEVER on the RT callback. */
+  void finalize_on_worker() {
+    meta_.ended_utc = utc_iso_now();
+    meta_.interruption_reason = resolve_interruption_reason();
+
+    const uint32_t bps = bytes_per_sample(meta_.sample_format);
+    bool patched_any = false;
+    if (raw_file_) {
+      const uint32_t data_bytes = static_cast<uint32_t>(
+          frames_written_raw_.load(std::memory_order_relaxed) * channels_ * bps);
+      if (patch_wav_header(raw_file_, data_bytes)) patched_any = true;
+      std::fclose(raw_file_);
+      raw_file_ = nullptr;
+    }
+    if (proc_file_) {
+      const uint32_t data_bytes = static_cast<uint32_t>(
+          frames_written_proc_.load(std::memory_order_relaxed) * channels_ * bps);
+      if (patch_wav_header(proc_file_, data_bytes)) patched_any = true;
+      std::fclose(proc_file_);
+      proc_file_ = nullptr;
+    }
+
+    if (write_error_.load(std::memory_order_relaxed) != 0u && patched_any) {
+      partial_file_preserved_.store(1u, std::memory_order_release);
+    }
+
+    write_sidecar_json();
+    finalized_.store(1u, std::memory_order_release);
+    active_.store(0u, std::memory_order_release);
   }
 
   void worker_loop() {
-    constexpr uint32_t kChunkSamples = 4096u;
-    std::vector<float> buf(kChunkSamples);
+    constexpr uint32_t kChunkFrames = 1024u;
+    const uint32_t chunk_samples = kChunkFrames * channels_;
+    std::vector<float> buf(chunk_samples);
     std::vector<uint8_t> scratch;
-    scratch.reserve(kChunkSamples * 4u);
+    scratch.reserve(chunk_samples * 4u);
     auto last_checkpoint = std::chrono::steady_clock::now();
 
-    auto drain_one = [&](SpscRing<float>& ring, std::FILE* file, std::atomic<uint64_t>& counter) -> bool {
-      if (!file) return false;
-      const uint32_t got = ring.pop(buf.data(), kChunkSamples);
-      if (got == 0u) return false;
-      if (!write_samples(file, buf.data(), got, meta_.sample_format, scratch)) {
-        last_error_.store(SE_ERR_IO, std::memory_order_relaxed);
-      } else {
-        counter.fetch_add(got / channels_, std::memory_order_relaxed);
+    auto drain_one = [&](SpscRing<float>& ring, std::FILE* file,
+                         std::atomic<uint64_t>& counter, bool& io_failed) -> bool {
+      if (!file || io_failed) return false;
+      const uint32_t avail_frames = ring.available_read() / channels_;
+      if (avail_frames == 0u) return false;
+      const uint32_t to_pop_frames = std::min(avail_frames, kChunkFrames);
+      const uint32_t popped_samples = ring.pop(buf.data(), to_pop_frames * channels_);
+      const uint32_t popped_frames = popped_samples / channels_;
+      if (popped_frames == 0u) return false;
+
+      const uint32_t delay_ms = test_writer_delay_ms_.load(std::memory_order_relaxed);
+      if (delay_ms > 0u) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+      }
+
+      uint32_t committed = 0u;
+      const bool ok = write_samples_atomic_frames(file, buf.data(), popped_frames,
+                                                  meta_.sample_format, scratch, committed);
+      if (committed > 0u) {
+        counter.fetch_add(committed, std::memory_order_relaxed);
+      }
+      if (!ok) {
+        io_failed = true;
+        accepting_rt_.store(0u, std::memory_order_release);
+        write_error_.store(1u, std::memory_order_release);
+        last_error_.store(SE_ERR_IO, std::memory_order_release);
+        uint32_t expected = SE_REC_INTERRUPT_NONE;
+        (void)interrupt_code_.compare_exchange_strong(
+            expected, SE_REC_INTERRUPT_DISK_WRITE_ERROR,
+            std::memory_order_acq_rel, std::memory_order_relaxed);
+        const uint32_t lost = (popped_frames > committed) ? (popped_frames - committed) : 0u;
+        if (lost > 0u) {
+          dropped_frames_.fetch_add(lost, std::memory_order_relaxed);
+        }
       }
       return true;
     };
 
+    bool io_failed = false;
+
     while (true) {
       bool did_work = false;
-      while (drain_one(raw_ring_, raw_file_, frames_written_raw_)) did_work = true;
-      while (drain_one(proc_ring_, proc_file_, frames_written_proc_)) did_work = true;
+      while (!io_failed && drain_one(*raw_ring_, raw_file_, frames_written_raw_, io_failed)) {
+        did_work = true;
+      }
+      while (!io_failed && drain_one(*proc_ring_, proc_file_, frames_written_proc_, io_failed)) {
+        did_work = true;
+      }
+
+      if (io_failed) {
+        /* Count remaining undrained queued frames as dropped before preserving partial file */
+        const uint32_t rem_raw = raw_file_ ? (raw_ring_->available_read() / channels_) : 0u;
+        const uint32_t rem_proc = proc_file_ ? (proc_ring_->available_read() / channels_) : 0u;
+        const uint32_t rem = std::max(rem_raw, rem_proc);
+        if (rem > 0u) {
+          dropped_frames_.fetch_add(rem, std::memory_order_relaxed);
+        }
+        break;
+      }
 
       /* Periodic header checkpoint (~1 s) for crash-recoverable WAV files */
       const auto now = std::chrono::steady_clock::now();
@@ -415,15 +596,20 @@ class WavRecorder {
         last_checkpoint = now;
       }
 
-      if (worker_stop_.load(std::memory_order_acquire) &&
-          raw_ring_.available_read() == 0u &&
-          proc_ring_.available_read() == 0u) {
+      const bool stop_or_interrupted =
+          worker_stop_.load(std::memory_order_acquire) ||
+          (interrupt_code_.load(std::memory_order_acquire) != SE_REC_INTERRUPT_NONE);
+      if (stop_or_interrupted &&
+          (raw_ring_->available_read() / channels_) == 0u &&
+          (proc_ring_->available_read() / channels_) == 0u) {
         break;
       }
       if (!did_work) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
       }
     }
+
+    finalize_on_worker();
   }
 
   void close_files_only() {
@@ -495,6 +681,8 @@ class WavRecorder {
     ofs << "    \"queueOverflows\": " << queue_overflows_.load(std::memory_order_relaxed) << ",\n";
     ofs << "    \"inputClipped\": " << (input_clipped_.load(std::memory_order_relaxed) ? "true" : "false") << ",\n";
     ofs << "    \"outputClipped\": " << (output_clipped_.load(std::memory_order_relaxed) ? "true" : "false") << ",\n";
+    ofs << "    \"writeError\": " << (write_error_.load(std::memory_order_relaxed) ? "true" : "false") << ",\n";
+    ofs << "    \"partialFilePreserved\": " << (partial_file_preserved_.load(std::memory_order_relaxed) ? "true" : "false") << ",\n";
     ofs << "    \"interruptedReason\": "
         << (meta_.interruption_reason.empty() ? "null" : ("\"" + json_escape(meta_.interruption_reason) + "\""))
         << "\n";
@@ -504,24 +692,37 @@ class WavRecorder {
 
   const uint32_t sample_rate_;
   const uint32_t channels_;
-  SpscRing<float> raw_ring_;
-  SpscRing<float> proc_ring_;
+  const uint32_t default_ring_samples_;
+  std::unique_ptr<SpscRing<float>> raw_ring_;
+  std::unique_ptr<SpscRing<float>> proc_ring_;
 
   mutable std::mutex control_mutex_;
+  mutable std::mutex reason_mutex_;
+  std::string explicit_stop_reason_;
   SessionMeta meta_{};
   std::FILE* raw_file_ = nullptr;
   std::FILE* proc_file_ = nullptr;
+  uint64_t bytes_written_total_ = 0u;
+  uint32_t test_ring_capacity_frames_ = 0u;
 
   std::atomic<uint32_t> active_{0u};
+  std::atomic<uint32_t> accepting_rt_{0u};
   std::atomic<uint32_t> paused_{0u};
+  std::atomic<uint32_t> finalized_{0u};
   std::atomic<uint32_t> track_selection_{SE_REC_TRACK_PROCESSED};
   std::atomic<uint32_t> dropped_frames_{0u};
   std::atomic<uint32_t> queue_overflows_{0u};
   std::atomic<uint32_t> input_clipped_{0u};
   std::atomic<uint32_t> output_clipped_{0u};
+  std::atomic<uint32_t> write_error_{0u};
+  std::atomic<uint32_t> partial_file_preserved_{0u};
+  std::atomic<uint32_t> interrupt_code_{SE_REC_INTERRUPT_NONE};
   std::atomic<int32_t> last_error_{SE_OK};
   std::atomic<uint64_t> frames_written_raw_{0u};
   std::atomic<uint64_t> frames_written_proc_{0u};
+
+  std::atomic<uint32_t> test_writer_delay_ms_{0u};
+  std::atomic<uint64_t> test_fail_after_bytes_{0u};
 
   std::atomic<bool> worker_stop_{false};
   std::thread worker_thread_;

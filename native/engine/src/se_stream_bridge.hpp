@@ -4,8 +4,10 @@
 /*
  * Portable Real-Time Stream Bridge Utilities (Phases 1, 2, 4):
  *   - Sample-format conversion (Float32, PCM16, packed PCM24, PCM32) + channel fold
- *   - Zero-allocation bounded O(1) stereo linear resampler (for mismatched capture/render rates)
- *   - Wait-free SPSC stereo ring buffer with explicit atomic overrun/underrun counters
+ *   - Pull-based continuous stereo linear resampler with lock-free drift-adjusted ratio
+ *   - Bounded, smoothed PI ring-occupancy clock-drift controller (+/-500 ppm clamp)
+ *   - Wait-free SPSC stereo ring buffer (16,384 frames = 341.33 ms @ 48 kHz) with
+ *     explicit atomic overrun/underrun/dropped-frame counters
  *
  * Strictly zero heap allocations, zero mutexes, zero syscalls on RT audio callbacks.
  * Enforces compile-time std::atomic<T>::is_always_lock_free on every RT atomic.
@@ -20,6 +22,11 @@
 #include "se_spsc_ring.hpp"
 
 namespace se {
+
+static_assert(std::atomic<uint32_t>::is_always_lock_free,
+              "se_stream_bridge requires lock-free std::atomic<uint32_t>");
+static_assert(std::atomic<float>::is_always_lock_free,
+              "se_stream_bridge requires lock-free std::atomic<float>");
 
 enum class SampleFormat : uint32_t {
   kFloat32 = 0,
@@ -92,7 +99,6 @@ inline void convert_to_stereo_float32(const uint8_t* src_bytes,
       dst_stereo[f * 2u + 0u] = m;
       dst_stereo[f * 2u + 1u] = m;
     } else {
-      /* Preserve primary L/R stereo pair (ch 0 & 1) cleanly */
       dst_stereo[f * 2u + 0u] = read_sample(f, 0u);
       dst_stereo[f * 2u + 1u] = read_sample(f, 1u);
     }
@@ -101,8 +107,7 @@ inline void convert_to_stereo_float32(const uint8_t* src_bytes,
 
 /*
  * Converts interleaved stereo float32 into target render buffer format & channel layout.
- * Extra channels beyond stereo (e.g., 5.1/7.1 devices) are zeroed safely so we
- * never leak uninitialized audio into surround channels.
+ * Extra channels beyond stereo (e.g., 5.1/7.1 devices) are zeroed safely.
  */
 inline void convert_from_stereo_float32(const float* src_stereo,
                                         uint32_t frame_count,
@@ -127,7 +132,8 @@ inline void convert_from_stereo_float32(const float* src_stereo,
         break;
       }
       case SampleFormat::kPcm24Packed: {
-        const double scaled = std::max(-8388608.0, std::min(8388607.0, static_cast<double>(c) * 8388607.0));
+        const double scaled =
+            std::max(-8388608.0, std::min(8388607.0, static_cast<double>(c) * 8388607.0));
         const int32_t s = static_cast<int32_t>(std::llround(scaled));
         uint8_t* p = dst_bytes + sample_idx * 3u;
         p[0] = static_cast<uint8_t>(s & 0xFF);
@@ -136,7 +142,8 @@ inline void convert_from_stereo_float32(const float* src_stereo,
         break;
       }
       case SampleFormat::kPcm32: {
-        const double scaled = std::max(-2147483648.0, std::min(2147483647.0, static_cast<double>(c) * 2147483647.0));
+        const double scaled =
+            std::max(-2147483648.0, std::min(2147483647.0, static_cast<double>(c) * 2147483647.0));
         const int32_t s = static_cast<int32_t>(std::llround(scaled));
         std::memcpy(dst_bytes + sample_idx * sizeof(int32_t), &s, sizeof(int32_t));
         break;
@@ -160,8 +167,88 @@ inline void convert_from_stereo_float32(const float* src_stereo,
 }
 
 /*
- * Real-time stereo linear resampler with continuous phase across blocks.
- * Zero heap allocations; handles arbitrary sample-rate mismatches (e.g. 44.1 kHz <-> 48 kHz).
+ * Lock-free stereo bridge ring buffer connecting RT capture/DSP producer to
+ * RT playback consumer.
+ * Default capacity: 16,384 stereo frames = 341.33 ms @ 48,000 Hz (371.52 ms @ 44,100 Hz).
+ * Tracks atomic overrun & underrun counts without blocking.
+ */
+template <size_t CapacityFrames = 16384>
+class StereoStreamRing {
+ public:
+  static constexpr uint32_t kCapacityFrames = static_cast<uint32_t>(CapacityFrames);
+
+  StereoStreamRing() : ring_(kCapacityFrames) {}
+
+  void reset() noexcept {
+    ring_.clear();
+    overrun_events_.store(0u, std::memory_order_relaxed);
+    dropped_frames_.store(0u, std::memory_order_relaxed);
+    underrun_events_.store(0u, std::memory_order_relaxed);
+    underrun_frames_.store(0u, std::memory_order_relaxed);
+  }
+
+  uint32_t capacity_frames() const noexcept { return ring_.capacity(); }
+
+  /* Producer (RT capture/DSP thread): non-blocking push; returns frames dropped if full. */
+  uint32_t push_interleaved(const float* stereo_in, uint32_t frame_count) noexcept {
+    if (!stereo_in || frame_count == 0u) return 0u;
+    static_assert(sizeof(StereoFrame) == 2u * sizeof(float),
+                  "StereoFrame must match interleaved float[2]");
+    const uint32_t written =
+        ring_.push(reinterpret_cast<const StereoFrame*>(stereo_in), frame_count);
+    const uint32_t dropped = frame_count - written;
+    if (dropped > 0u) {
+      overrun_events_.fetch_add(1u, std::memory_order_relaxed);
+      dropped_frames_.fetch_add(dropped, std::memory_order_relaxed);
+    }
+    return dropped;
+  }
+
+  /* Consumer (RT render thread): pops one frame without blocking; returns false on underrun. */
+  bool pop_one(StereoFrame& out_frame) noexcept {
+    if (ring_.pop(&out_frame, 1u) == 1u) return true;
+    out_frame = StereoFrame{0.0f, 0.0f};
+    return false;
+  }
+
+  /* Records an underrun event + missing frame count from RT pull consumer. */
+  void record_underrun(uint32_t missing_frames) noexcept {
+    if (missing_frames == 0u) return;
+    underrun_events_.fetch_add(1u, std::memory_order_relaxed);
+    underrun_frames_.fetch_add(missing_frames, std::memory_order_relaxed);
+  }
+
+  /* Consumer bulk pop; zero-fills remainder on underrun. */
+  uint32_t pop_interleaved(float* stereo_out, uint32_t frame_count) noexcept {
+    if (!stereo_out || frame_count == 0u) return 0u;
+    const uint32_t got =
+        ring_.pop(reinterpret_cast<StereoFrame*>(stereo_out), frame_count);
+    if (got < frame_count) {
+      const uint32_t missing = frame_count - got;
+      std::memset(stereo_out + static_cast<size_t>(got) * 2u, 0,
+                  static_cast<size_t>(missing) * 2u * sizeof(float));
+      record_underrun(missing);
+    }
+    return got;
+  }
+
+  uint32_t available_frames() const noexcept { return ring_.available_read(); }
+  uint32_t overrun_events() const noexcept { return overrun_events_.load(std::memory_order_relaxed); }
+  uint32_t dropped_frames() const noexcept { return dropped_frames_.load(std::memory_order_relaxed); }
+  uint32_t underrun_events() const noexcept { return underrun_events_.load(std::memory_order_relaxed); }
+  uint32_t underrun_frames() const noexcept { return underrun_frames_.load(std::memory_order_relaxed); }
+
+ private:
+  SpscRing<StereoFrame> ring_;
+  std::atomic<uint32_t> overrun_events_{0u};
+  std::atomic<uint32_t> dropped_frames_{0u};
+  std::atomic<uint32_t> underrun_events_{0u};
+  std::atomic<uint32_t> underrun_frames_{0u};
+};
+
+/*
+ * Real-time push-side linear resampler (capture rate -> engine rate) with
+ * continuous fractional phase across block boundaries and zero heap allocations.
  */
 class StereoLinearResampler {
  public:
@@ -181,10 +268,6 @@ class StereoLinearResampler {
 
   bool is_passthrough() const noexcept { return in_rate_ == out_rate_; }
 
-  /*
-   * Resamples in_frames stereo float32 frames into dst_stereo (up to max_out_frames).
-   * Returns exact number of output frames written.
-   */
   uint32_t process(const float* in_stereo,
                    uint32_t in_frames,
                    float* out_stereo,
@@ -207,7 +290,6 @@ class StereoLinearResampler {
     }
 
     uint32_t produced = 0u;
-    /* Virtual stream: index -1 is prev sample, indices [0 .. in_frames - 1] are in_stereo */
     while (produced < max_out_frames) {
       const int64_t idx0 = static_cast<int64_t>(std::floor(phase_));
       const int64_t idx1 = idx0 + 1;
@@ -243,66 +325,206 @@ class StereoLinearResampler {
 };
 
 /*
- * Lock-free stereo bridge ring buffer connecting RT capture/DSP producer to
- * RT playback consumer. Tracks atomic overrun & underrun counts without blocking.
+ * Bounded, Smoothed PI Ring-Occupancy Clock-Drift Controller:
+ *   - Compensates actual hardware oscillator drift between independent capture
+ *     and playback devices (even when both report nominally equal 48,000 Hz).
+ *   - Runs ONLY on a non-RT control tick (or lock-free pure-math update) using
+ *     ring.available_frames() — NEVER calls blocking OS/COM/IAudioClock APIs
+ *     from an RT audio callback.
+ *   - Hard correction clamp: +/- kMaxCorrectionPpm (default +/-500 ppm = +/-0.05%,
+ *     ~0.86 cents pitch change — imperceptible while covering real crystal drift).
+ *   - Publishes drift correction to RT pull resampler via lock-free std::atomic<float>.
  */
-template <size_t CapacityFrames = 16384>
-class StereoStreamRing {
-  static_assert(std::atomic<uint32_t>::is_always_lock_free,
-                "StereoStreamRing counters must be always lock-free on target architecture");
-
+class ClockDriftController {
  public:
-  StereoStreamRing() : ring_(static_cast<uint32_t>(CapacityFrames)) {}
+  static constexpr float kDefaultMaxCorrectionPpm = 500.0f; /* +/- 0.05% hard clamp */
+  static constexpr double kMaxSlewPpmPerSec = 150.0;        /* Smooth ramp; prevents pitch glitches */
+
+  void configure(uint32_t engine_rate_hz,
+                 uint32_t render_rate_hz,
+                 uint32_t target_fill_frames,
+                 float max_correction_ppm = kDefaultMaxCorrectionPpm) noexcept {
+    engine_rate_hz_ = static_cast<double>(std::max<uint32_t>(8000u, engine_rate_hz));
+    nominal_ratio_ = (render_rate_hz > 0u)
+                         ? (engine_rate_hz_ / static_cast<double>(render_rate_hz))
+                         : 1.0;
+    target_fill_ = static_cast<double>(std::max<uint32_t>(128u, target_fill_frames));
+    max_ppm_ = std::max(50.0f, std::min(2000.0f, max_correction_ppm));
+    reset();
+  }
 
   void reset() noexcept {
-    ring_.clear();
-    overrun_events_.store(0u, std::memory_order_relaxed);
-    dropped_frames_.store(0u, std::memory_order_relaxed);
-    underrun_events_.store(0u, std::memory_order_relaxed);
-    underrun_frames_.store(0u, std::memory_order_relaxed);
+    smoothed_fill_ = target_fill_;
+    integral_ppm_ = 0.0;
+    slewed_ppm_ = 0.0;
+    applied_ppm_.store(0.0f, std::memory_order_relaxed);
+    effective_ratio_.store(static_cast<float>(nominal_ratio_), std::memory_order_release);
+    last_observed_fill_.store(static_cast<uint32_t>(target_fill_), std::memory_order_relaxed);
+    initialized_ = false;
   }
 
-  /* Producer (RT capture/DSP thread): non-blocking push; returns frames dropped if full. */
-  uint32_t push_interleaved(const float* stereo_in, uint32_t frame_count) noexcept {
-    if (!stereo_in || frame_count == 0u) return 0u;
-    static_assert(sizeof(StereoFrame) == 2u * sizeof(float), "StereoFrame must match interleaved float[2]");
-    const uint32_t written =
-        ring_.push(reinterpret_cast<const StereoFrame*>(stereo_in), frame_count);
-    const uint32_t dropped = frame_count - written;
-    if (dropped > 0u) {
-      overrun_events_.fetch_add(1u, std::memory_order_relaxed);
-      dropped_frames_.fetch_add(dropped, std::memory_order_relaxed);
+  /*
+   * Non-RT periodic update (e.g. every dt_sec = 0.01 .. 0.02 s).
+   * Pure arithmetic + atomic store; zero locks, zero device API calls.
+   *
+   * Plant model (normalized to milliseconds, sample-rate independent):
+   *   d(err_ms)/dt = 1e-3 * (drift_ppm - applied_ppm)   [ms/s]
+   * Overdamped PI (omega_n = 0.09 rad/s, zeta = 1.1):
+   *   Kp_ms = 2 * zeta * omega_n / 1e-3 = 198.0 ppm/ms
+   *   Ki_ms = (omega_n^2) / 1e-3        =   8.1 ppm/(ms * s)
+   * Followed by +/-max_ppm_ clamp and +/-150 ppm/s slew-rate limiter.
+   *
+   * Sign convention:
+   *   err_ms = (smoothed_fill - target_fill) * 1000 / engine_rate_hz
+   *   Capture faster than render -> fill grows (err_ms > 0) -> consume faster (+ppm).
+   *   Capture slower than render -> fill shrinks (err_ms < 0) -> consume slower (-ppm).
+   */
+  float update_from_occupancy(uint32_t current_fill_frames, double dt_sec) noexcept {
+    last_observed_fill_.store(current_fill_frames, std::memory_order_relaxed);
+    const double dt = std::max(0.001, std::min(0.25, dt_sec));
+    const double fill = static_cast<double>(current_fill_frames);
+
+    if (!initialized_) {
+      smoothed_fill_ = fill;
+      initialized_ = true;
+    } else {
+      /* 500 ms smoothing filter suppresses packetization / period jitter */
+      const double alpha = 1.0 - std::exp(-dt / 0.500);
+      smoothed_fill_ += alpha * (fill - smoothed_fill_);
     }
-    return dropped;
-  }
 
-  /* Consumer (RT render thread): non-blocking pop; zero-fills remainder on underrun. */
-  uint32_t pop_interleaved(float* stereo_out, uint32_t frame_count) noexcept {
-    if (!stereo_out || frame_count == 0u) return 0u;
-    const uint32_t got =
-        ring_.pop(reinterpret_cast<StereoFrame*>(stereo_out), frame_count);
-    if (got < frame_count) {
-      const uint32_t missing = frame_count - got;
-      std::memset(stereo_out + static_cast<size_t>(got) * 2u, 0,
-                  static_cast<size_t>(missing) * 2u * sizeof(float));
-      underrun_events_.fetch_add(1u, std::memory_order_relaxed);
-      underrun_frames_.fetch_add(missing, std::memory_order_relaxed);
+    const double err_ms = ((smoothed_fill_ - target_fill_) * 1000.0) / engine_rate_hz_;
+
+    constexpr double kKpMs = 198.0;
+    constexpr double kKiMs = 8.1;
+
+    const double p_ppm = kKpMs * err_ms;
+    const double lim = static_cast<double>(max_ppm_);
+
+    /* Conditional integration anti-windup */
+    const double next_i = integral_ppm_ + (kKiMs * err_ms * dt);
+    const double raw_total = p_ppm + next_i;
+    if ((raw_total > -lim && raw_total < lim) ||
+        (raw_total >= lim && err_ms < 0.0) ||
+        (raw_total <= -lim && err_ms > 0.0)) {
+      integral_ppm_ = std::max(-lim, std::min(lim, next_i));
     }
-    return got;
+
+    const double target_ppm = std::max(-lim, std::min(lim, p_ppm + integral_ppm_));
+
+    /* Bounded slew rate prevents audible pitch jumps during OS scheduling spikes */
+    const double max_step = kMaxSlewPpmPerSec * dt;
+    const double delta = target_ppm - slewed_ppm_;
+    if (delta > max_step) {
+      slewed_ppm_ += max_step;
+    } else if (delta < -max_step) {
+      slewed_ppm_ -= max_step;
+    } else {
+      slewed_ppm_ = target_ppm;
+    }
+    slewed_ppm_ = std::max(-lim, std::min(lim, slewed_ppm_));
+
+    const float ppm_f = static_cast<float>(slewed_ppm_);
+    const double eff_ratio = nominal_ratio_ * (1.0 + slewed_ppm_ * 1e-6);
+
+    applied_ppm_.store(ppm_f, std::memory_order_relaxed);
+    effective_ratio_.store(static_cast<float>(eff_ratio), std::memory_order_release);
+    return ppm_f;
   }
 
-  uint32_t available_frames() const noexcept { return ring_.available_read(); }
-  uint32_t overrun_events() const noexcept { return overrun_events_.load(std::memory_order_relaxed); }
-  uint32_t dropped_frames() const noexcept { return dropped_frames_.load(std::memory_order_relaxed); }
-  uint32_t underrun_events() const noexcept { return underrun_events_.load(std::memory_order_relaxed); }
-  uint32_t underrun_frames() const noexcept { return underrun_frames_.load(std::memory_order_relaxed); }
+  /* Wait-free RT reader */
+  double effective_ratio() const noexcept {
+    return static_cast<double>(effective_ratio_.load(std::memory_order_acquire));
+  }
+  float applied_ppm() const noexcept { return applied_ppm_.load(std::memory_order_relaxed); }
+  uint32_t last_observed_fill() const noexcept {
+    return last_observed_fill_.load(std::memory_order_relaxed);
+  }
+  double target_fill_frames() const noexcept { return target_fill_; }
+  float max_correction_ppm() const noexcept { return max_ppm_; }
 
  private:
-  SpscRing<StereoFrame> ring_;
-  std::atomic<uint32_t> overrun_events_{0u};
-  std::atomic<uint32_t> dropped_frames_{0u};
-  std::atomic<uint32_t> underrun_events_{0u};
-  std::atomic<uint32_t> underrun_frames_{0u};
+  double engine_rate_hz_ = 48000.0;
+  double nominal_ratio_ = 1.0;
+  double target_fill_ = 1536.0;
+  float max_ppm_ = kDefaultMaxCorrectionPpm;
+  double smoothed_fill_ = 1536.0;
+  double integral_ppm_ = 0.0;
+  double slewed_ppm_ = 0.0;
+  bool initialized_ = false;
+
+  std::atomic<float> applied_ppm_{0.0f};
+  std::atomic<float> effective_ratio_{1.0f};
+  std::atomic<uint32_t> last_observed_fill_{0u};
+};
+
+/*
+ * Pull-Based Continuous Stereo Resampler (RT Render Thread):
+ *   - Reads frames on demand from StereoStreamRing using the lock-free
+ *     effective_ratio published by ClockDriftController.
+ *   - Maintains exact fractional phase in [0.0, 1.0) across blocks with ZERO
+ *     discarded samples and ZERO heap allocations.
+ *   - Handles BOTH nominal rate differences (e.g., 48 kHz -> 44.1 kHz) AND
+ *     subtle independent-clock drift (e.g., 48,000 Hz vs 48,007 Hz) seamlessly.
+ */
+class StereoPullResampler {
+ public:
+  void reset() noexcept {
+    phase_ = 0.0;
+    s0_ = StereoFrame{0.0f, 0.0f};
+    s1_ = StereoFrame{0.0f, 0.0f};
+    primed_ = false;
+  }
+
+  template <size_t CapacityFrames>
+  uint32_t pull_from_ring(StereoStreamRing<CapacityFrames>& ring,
+                          double step_ratio,
+                          float* out_stereo,
+                          uint32_t out_frames) noexcept {
+    if (!out_stereo || out_frames == 0u) return 0u;
+    const double step = std::max(0.1, std::min(10.0, step_ratio));
+
+    uint32_t underrun_count = 0u;
+
+    if (!primed_) {
+      if (!ring.pop_one(s0_) || !ring.pop_one(s1_)) {
+        std::memset(out_stereo, 0, static_cast<size_t>(out_frames) * 2u * sizeof(float));
+        ring.record_underrun(out_frames);
+        return 0u;
+      }
+      phase_ = 0.0;
+      primed_ = true;
+    }
+
+    for (uint32_t f = 0; f < out_frames; ++f) {
+      while (phase_ >= 1.0) {
+        s0_ = s1_;
+        if (!ring.pop_one(s1_)) {
+          s1_ = StereoFrame{0.0f, 0.0f};
+          ++underrun_count;
+          phase_ = 0.0;
+          break;
+        }
+        phase_ -= 1.0;
+      }
+
+      const float frac = static_cast<float>(phase_);
+      out_stereo[f * 2u + 0u] = s0_.l + frac * (s1_.l - s0_.l);
+      out_stereo[f * 2u + 1u] = s0_.r + frac * (s1_.r - s0_.r);
+      phase_ += step;
+    }
+
+    if (underrun_count > 0u) {
+      ring.record_underrun(underrun_count);
+    }
+    return out_frames - underrun_count;
+  }
+
+ private:
+  double phase_ = 0.0;
+  StereoFrame s0_{0.0f, 0.0f};
+  StereoFrame s1_{0.0f, 0.0f};
+  bool primed_ = false;
 };
 
 }  // namespace se

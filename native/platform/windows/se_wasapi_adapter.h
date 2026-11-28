@@ -65,7 +65,11 @@ typedef struct SeWinStreamStats {
   uint32_t dropped_capture_frames;
   uint32_t queue_underruns;
   uint32_t underrun_frames;
+  uint32_t ring_fill_frames;
+  uint32_t ring_target_frames;
+  uint32_t ring_capacity_frames;
   uint32_t recovery_attempts;
+  float drift_applied_ppm;        /* Bounded [-500, +500] ppm adaptive drift rate correction */
   int32_t last_hresult;
 } SeWinStreamStats;
 

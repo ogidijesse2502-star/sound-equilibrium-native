@@ -722,10 +722,23 @@ SE_API int32_t se_recorder_stop(SeAudioEngine* engine, const char* interruption_
   return engine->recorder.stop(interruption_reason);
 }
 
+SE_API void se_recorder_signal_interrupted_rt(SeAudioEngine* engine, uint32_t interrupt_code) {
+  if (!engine) return;
+  engine->recorder.signal_interrupted_rt(interrupt_code);
+}
+
 SE_API int32_t se_recorder_get_status(const SeAudioEngine* engine, SeRecordingStatus* out_status) {
   if (!engine || !out_status) return SE_ERR_INVALID_ARG;
   engine->recorder.get_status(out_status);
   return SE_OK;
+}
+
+SE_API void se_recorder_set_test_faults(SeAudioEngine* engine,
+                                        uint32_t writer_delay_ms,
+                                        uint64_t fail_after_data_bytes,
+                                        uint32_t ring_capacity_frames) {
+  if (!engine) return;
+  engine->recorder.set_test_faults(writer_delay_ms, fail_after_data_bytes, ring_capacity_frames);
 }
 
 SE_API int32_t se_audio_engine_start_test_signal(SeAudioEngine* engine) {

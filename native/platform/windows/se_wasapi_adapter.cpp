@@ -249,6 +249,7 @@ struct WasapiSession {
   std::atomic<int32_t> last_hr{S_OK};
 
   se::StereoStreamRing<16384> bridge_ring;
+  se::ClockDriftController drift_controller;
   std::thread supervisor_thread;
 
   void stop_and_join() {
@@ -370,14 +371,41 @@ HRESULT run_single_wasapi_epoch(WasapiSession* s) {
   s->render_period.store(ren_period_frames, std::memory_order_relaxed);
   s->render_v3.store(ren_v3, std::memory_order_relaxed);
 
-  /* Report estimated shared-mode period latency to engine telemetry */
+  /*
+   * Configure bounded smoothed PI clock-drift controller for independent
+   * capture/render device oscillators:
+   * - Ring capacity: 16,384 stereo frames (341.33 ms @ 48 kHz).
+   * - Target fill: max(cap_period + ren_period + 512, 32 ms @ engine_rate),
+   *   clamped safely inside [512, 6144] frames.
+   * - Correction bound: +/-500 ppm, updated ONLY from a non-RT 20 ms control thread
+   *   (zero blocking device API calls such as IAudioClock from RT callbacks).
+   */
+  const uint32_t target_fill_frames = do_render
+      ? std::min<uint32_t>(
+            6144u,
+            std::max<uint32_t>(
+                std::max<uint32_t>(512u, cap_period_frames + ren_period_frames + 512u),
+                (s->engine_sample_rate_hz * 32u) / 1000u))
+      : 0u;
+  if (do_render) {
+    s->drift_controller.configure(s->engine_sample_rate_hz, ren_mix->nSamplesPerSec,
+                                  target_fill_frames);
+  } else {
+    s->drift_controller.configure(s->engine_sample_rate_hz, s->engine_sample_rate_hz, 0u);
+  }
+
+  /* Report estimated shared-mode period + target bridge latency to engine telemetry */
   const float cap_ms = (1000.0f * static_cast<float>(cap_period_frames)) /
                        static_cast<float>(std::max<DWORD>(1, cap_mix->nSamplesPerSec));
   const float ren_ms = do_render
       ? (1000.0f * static_cast<float>(ren_period_frames)) /
             static_cast<float>(std::max<DWORD>(1, ren_mix->nSamplesPerSec))
       : 0.0f;
-  se_audio_engine_set_reported_latency_ms(s->engine, cap_ms + ren_ms);
+  const float bridge_ms = do_render
+      ? (1000.0f * static_cast<float>(target_fill_frames)) /
+            static_cast<float>(std::max<uint32_t>(1u, s->engine_sample_rate_hz))
+      : 0.0f;
+  se_audio_engine_set_reported_latency_ms(s->engine, cap_ms + ren_ms + bridge_ms);
 
   /* Pre-allocate all RT scratch buffers BEFORE starting streams (zero allocations in RT loops) */
   constexpr uint32_t kMaxScratchFrames = 8192u;
@@ -389,9 +417,23 @@ HRESULT run_single_wasapi_epoch(WasapiSession* s) {
   cap_resampler.configure(cap_mix->nSamplesPerSec, s->engine_sample_rate_hz);
 
   std::atomic<int32_t> rt_error{S_OK};
+  std::atomic<uint32_t> epoch_done{0u};
   std::thread render_thread;
+  std::thread drift_control_thread;
 
   if (do_render) {
+    /* Non-RT 20 ms drift controller loop: reads lock-free ring fill, publishes atomic ratio */
+    drift_control_thread = std::thread([s, &epoch_done, &rt_error]() {
+      while (epoch_done.load(std::memory_order_acquire) == 0u &&
+             s->stop_requested.load(std::memory_order_acquire) == 0u &&
+             s->device_lost_flag.load(std::memory_order_acquire) == 0u &&
+             rt_error.load(std::memory_order_acquire) == S_OK) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        const uint32_t fill = s->bridge_ring.available_frames();
+        (void)s->drift_controller.update_from_occupancy(fill, 0.020);
+      }
+    });
+
     /* Pre-fill render buffer with silence before Start() */
     BYTE* init_buf = nullptr;
     if (SUCCEEDED(ren_writer->GetBuffer(ren_buffer_frames, &init_buf)) && init_buf) {
@@ -399,18 +441,17 @@ HRESULT run_single_wasapi_epoch(WasapiSession* s) {
       ren_writer->ReleaseBuffer(ren_buffer_frames, AUDCLNT_BUFFERFLAGS_SILENT);
     }
 
-    const uint32_t ren_rate = ren_mix->nSamplesPerSec;
     const uint32_t ren_ch = ren_mix->nChannels;
-    const uint32_t eng_rate = s->engine_sample_rate_hz;
 
-    render_thread = std::thread([&, ren_rate, ren_ch, eng_rate]() {
+    render_thread = std::thread([&, ren_ch, target_fill_frames]() {
       DWORD task_idx = 0;
       HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task_idx);
 
-      std::vector<float> pop_buf(kMaxScratchFrames * 2u, 0.0f);
       std::vector<float> resamp_buf(kMaxScratchFrames * 2u, 0.0f);
-      se::StereoLinearResampler ren_resampler;
-      ren_resampler.configure(eng_rate, ren_rate);
+      se::StereoPullResampler ren_resampler;
+      ren_resampler.reset();
+      bool primed = false;
+      uint32_t prime_waits = 0u;
 
       while (s->stop_requested.load(std::memory_order_acquire) == 0u &&
              s->device_lost_flag.load(std::memory_order_acquire) == 0u &&
@@ -435,29 +476,39 @@ HRESULT run_single_wasapi_epoch(WasapiSession* s) {
           break;
         }
 
-        const float* final_stereo = nullptr;
-        if (ren_resampler.is_passthrough()) {
-          const uint32_t got = s->bridge_ring.pop_interleaved(pop_buf.data(), to_write);
-          if (got < to_write) se_audio_engine_report_xrun(s->engine);
-          final_stereo = pop_buf.data();
-        } else {
-          const uint32_t need_in = std::min<uint32_t>(
-              kMaxScratchFrames,
-              static_cast<uint32_t>(std::ceil(static_cast<double>(to_write) *
-                                              static_cast<double>(eng_rate) /
-                                              static_cast<double>(ren_rate))) + 2u);
-          const uint32_t got = s->bridge_ring.pop_interleaved(pop_buf.data(), need_in);
-          if (got < need_in) se_audio_engine_report_xrun(s->engine);
-          const uint32_t produced =
-              ren_resampler.process(pop_buf.data(), need_in, resamp_buf.data(), to_write);
-          if (produced < to_write) {
-            std::memset(resamp_buf.data() + static_cast<size_t>(produced) * 2u, 0,
-                        static_cast<size_t>(to_write - produced) * 2u * sizeof(float));
+        /*
+         * Wait briefly at startup until the capture bridge reaches target_fill_frames
+         * (capped at 10 render callbacks) so initial playback starts centered instead
+         * of immediately underrunning.
+         */
+        if (!primed) {
+          if (s->bridge_ring.available_frames() >= target_fill_frames || prime_waits >= 10u) {
+            primed = true;
+          } else {
+            ++prime_waits;
+            std::memset(dst_bytes, 0, static_cast<size_t>(to_write) * ren_mix->nBlockAlign);
+            rhr = ren_writer->ReleaseBuffer(to_write, AUDCLNT_BUFFERFLAGS_SILENT);
+            if (FAILED(rhr)) {
+              rt_error.store(static_cast<int32_t>(rhr), std::memory_order_release);
+              break;
+            }
+            continue;
           }
-          final_stereo = resamp_buf.data();
         }
 
-        se::convert_from_stereo_float32(final_stereo, to_write, ren_ch, ren_fmt, dst_bytes);
+        /*
+         * Lock-free pull-based resampling driven by bounded (+/-500 ppm) effective_ratio
+         * published from the non-RT drift controller. Zero discarded frames and zero
+         * blocking device API calls in the RT render thread.
+         */
+        const double ratio = s->drift_controller.effective_ratio();
+        const uint32_t produced =
+            ren_resampler.pull_from_ring(s->bridge_ring, ratio, resamp_buf.data(), to_write);
+        if (produced < to_write) {
+          se_audio_engine_report_xrun(s->engine);
+        }
+
+        se::convert_from_stereo_float32(resamp_buf.data(), to_write, ren_ch, ren_fmt, dst_bytes);
         rhr = ren_writer->ReleaseBuffer(to_write, 0);
         if (FAILED(rhr)) {
           rt_error.store(static_cast<int32_t>(rhr), std::memory_order_release);
@@ -548,16 +599,32 @@ HRESULT run_single_wasapi_epoch(WasapiSession* s) {
       }
     }
 
+    /*
+     * Wait-free RT disconnect / stop signal: notify the recording worker thread
+     * atomically so it drains all remaining committed frames and finalizes WAV +
+     * .meta.json off the RT thread (ZERO locks, ZERO file I/O in RT).
+     */
+    const bool lost_or_err =
+        (s->device_lost_flag.load(std::memory_order_acquire) != 0u) ||
+        (rt_error.load(std::memory_order_acquire) != S_OK);
+    se_recorder_signal_interrupted_rt(
+        s->engine,
+        lost_or_err ? SE_REC_INTERRUPT_DEVICE_LOST : SE_REC_INTERRUPT_STREAM_STOPPED);
+
     if (cap_mmcss) AvRevertMmThreadCharacteristics(cap_mmcss);
     cap_client->Stop();
     if (do_render) ren_client->Stop();
   }
 
-  /* Ensure render thread exits cleanly */
+  /* Ensure render & drift-control threads exit cleanly */
+  epoch_done.store(1u, std::memory_order_release);
   const int32_t final_rt_hr = rt_error.load(std::memory_order_acquire);
   if (render_thread.joinable()) {
     if (ren_event) SetEvent(ren_event);
     render_thread.join();
+  }
+  if (drift_control_thread.joinable()) {
+    drift_control_thread.join();
   }
 
   if (cap_mix) CoTaskMemFree(cap_mix);
@@ -772,7 +839,11 @@ SE_API int32_t se_win_stream_get_stats(SeWinStreamStats* out_stats) {
   out_stats->dropped_capture_frames = g_session.bridge_ring.dropped_frames();
   out_stats->queue_underruns = g_session.bridge_ring.underrun_events();
   out_stats->underrun_frames = g_session.bridge_ring.underrun_frames();
+  out_stats->ring_fill_frames = g_session.bridge_ring.available_frames();
+  out_stats->ring_target_frames = static_cast<uint32_t>(g_session.drift_controller.target_fill_frames());
+  out_stats->ring_capacity_frames = g_session.bridge_ring.capacity_frames();
   out_stats->recovery_attempts = g_session.recovery_attempts.load(std::memory_order_relaxed);
+  out_stats->drift_applied_ppm = g_session.drift_controller.applied_ppm();
   out_stats->last_hresult = g_session.last_hr.load(std::memory_order_acquire);
   return SE_OK;
 }

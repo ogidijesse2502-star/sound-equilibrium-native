@@ -228,7 +228,15 @@ final class _SeWinStreamStats extends Struct {
   @Uint32()
   external int underrunFrames;
   @Uint32()
+  external int ringFillFrames;
+  @Uint32()
+  external int ringTargetFrames;
+  @Uint32()
+  external int ringCapacityFrames;
+  @Uint32()
   external int recoveryAttempts;
+  @Float()
+  external double driftAppliedPpm;
   @Int32()
   external int lastHresult;
 }

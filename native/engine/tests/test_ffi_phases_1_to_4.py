@@ -84,6 +84,24 @@ class SeRecordingRequest(ctypes.Structure):
     ]
 
 
+class SeRecordingStatus(ctypes.Structure):
+    _fields_ = [
+        ("active", ctypes.c_uint32),
+        ("paused", ctypes.c_uint32),
+        ("finalized", ctypes.c_uint32),
+        ("dropped_frames", ctypes.c_uint32),
+        ("queue_overflows", ctypes.c_uint32),
+        ("input_clipped", ctypes.c_uint32),
+        ("output_clipped", ctypes.c_uint32),
+        ("write_error", ctypes.c_uint32),
+        ("partial_file_preserved", ctypes.c_uint32),
+        ("interrupt_code", ctypes.c_uint32),
+        ("frames_written", ctypes.c_uint64),
+        ("elapsed_seconds", ctypes.c_double),
+        ("last_error", ctypes.c_int32),
+    ]
+
+
 METER_CB = ctypes.CFUNCTYPE(None, ctypes.POINTER(SeMeterFrame), ctypes.c_void_p)
 
 
@@ -113,6 +131,10 @@ def main() -> int:
     lib.se_recorder_start.restype = ctypes.c_int32
     lib.se_recorder_stop.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
     lib.se_recorder_stop.restype = ctypes.c_int32
+    lib.se_recorder_signal_interrupted_rt.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    lib.se_recorder_signal_interrupted_rt.restype = None
+    lib.se_recorder_get_status.argtypes = [ctypes.c_void_p, ctypes.POINTER(SeRecordingStatus)]
+    lib.se_recorder_get_status.restype = ctypes.c_int32
 
     assert lib.se_audio_engine_abi_version() == 2
 
@@ -168,7 +190,43 @@ def main() -> int:
             assert meta["trackSelection"] == "paired"
             assert meta["format"]["bitDepth"] == 16
             assert meta["health"]["droppedFrames"] == 0
+            assert meta["health"]["writeError"] is False
             assert meta["soundProfileSnapshot"]["name"] == "Movie / Dialogue"
+
+        # Verify wait-free RT device-loss signal drains & self-finalizes WAV via FFI
+        req_lost = SeRecordingRequest(
+            output_dir=tmpdir.encode("utf-8"),
+            base_filename=b"ffi_device_lost",
+            track_selection=1,  # PROCESSED
+            sample_format=0,    # PCM16
+            route_mode=1,       # MIC_MONITOR
+            source_device_name=b"Simulated Mic",
+            output_device_name=b"None",
+            profile_id=b"factory-movie-dialogue",
+            profile_name=b"Movie / Dialogue",
+        )
+        assert lib.se_recorder_start(eng, ctypes.byref(req_lost)) == 0
+        time.sleep(0.15)
+        lib.se_recorder_signal_interrupted_rt(eng, 1)  # SE_REC_INTERRUPT_DEVICE_LOST
+        st = SeRecordingStatus()
+        for _ in range(100):
+            assert lib.se_recorder_get_status(eng, ctypes.byref(st)) == 0
+            if st.finalized == 1 and st.active == 0:
+                break
+            time.sleep(0.01)
+        assert st.finalized == 1 and st.active == 0
+        assert st.interrupt_code == 1
+        assert st.frames_written > 2000
+        assert lib.se_recorder_stop(eng, b"audio_device_disconnected") == 0
+
+        lost_wav = os.path.join(tmpdir, "ffi_device_lost_processed.wav")
+        lost_meta = os.path.join(tmpdir, "ffi_device_lost.meta.json")
+        with wave.open(lost_wav, "rb") as wf_lost:
+            assert wf_lost.getnframes() == st.frames_written
+        with open(lost_meta, "r", encoding="utf-8") as mf:
+            lmeta = json.load(mf)
+            assert lmeta["health"]["interruptedReason"] == "audio_device_disconnected"
+            assert lmeta["health"]["writeError"] is False
 
     assert lib.se_audio_engine_stop_test_signal(eng) == 0
     assert lib.se_audio_engine_set_meter_callback(eng, METER_CB(0), None, 25) == 0
