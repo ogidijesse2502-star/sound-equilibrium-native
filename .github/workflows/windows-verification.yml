@@ -1,0 +1,121 @@
+name: Windows Phases 1-4 Verification
+
+on:
+  pull_request:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Flutter version policy:
+  # - app/pubspec.yaml requires Dart SDK '>=3.3.0 <4.0.0' (README: Flutter 3.x / Dart 3.3+).
+  # - app/lib uses Color.withValues() (Flutter >= 3.27.0) and ThemeData.cardTheme: CardThemeData(...)
+  #   (Flutter >= 3.32.0). Flutter 3.32.8 bundles Dart 3.8.1, satisfying all repository constraints.
+  FLUTTER_VERSION: '3.32.8'
+
+jobs:
+  windows-verify:
+    name: Windows 2022 Native + Flutter Verification (Phase 5 Disabled)
+    runs-on: windows-2022
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set Up Pinned Flutter SDK (${{ env.FLUTTER_VERSION }})
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          architecture: x64
+          cache: true
+
+      - name: Verify Flutter Toolchain & Enable Desktop/Web Targets
+        shell: pwsh
+        run: |
+          flutter --version
+          flutter config --no-analytics --enable-windows-desktop --enable-web
+
+      - name: Ensure Missing Flutter Platform Runner Scaffolds (No Overwrite, No New Tests)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $appDir = Join-Path $env:GITHUB_WORKSPACE 'app'
+          $missingPlatforms = @()
+          if (-not (Test-Path -LiteralPath (Join-Path $appDir 'windows') -PathType Container)) {
+            $missingPlatforms += 'windows'
+          }
+          if (-not (Test-Path -LiteralPath (Join-Path $appDir 'web') -PathType Container)) {
+            $missingPlatforms += 'web'
+          }
+          if ($missingPlatforms.Count -gt 0) {
+            $widgetTestPath = Join-Path $appDir 'test\widget_test.dart'
+            $hadWidgetTest = Test-Path -LiteralPath $widgetTestPath -PathType Leaf
+            Push-Location -LiteralPath $appDir
+            try {
+              & flutter create --platforms ($missingPlatforms -join ',') --project-name sound_equilibrium --no-overwrite .
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              # Do not leave behind flutter create's template MyApp test if it did not exist in repo.
+              if (-not $hadWidgetTest -and (Test-Path -LiteralPath $widgetTestPath -PathType Leaf)) {
+                Remove-Item -LiteralPath $widgetTestPath -Force
+              }
+            } finally {
+              Pop-Location
+            }
+          } else {
+            Write-Host 'Flutter windows/ and web/ runner directories already exist; skipping scaffold generation.'
+          }
+
+      - name: Run Windows Phases 1-4 Verifier (DLL Staging Disabled)
+        id: run_verifier
+        shell: pwsh
+        run: |
+          # Keep DLL staging disabled (do NOT pass -StageDllForRunner).
+          # Verifier enforces read-only audio device inventory, Phase 5 disabled/gated,
+          # and exit codes: 0 = all automated checks passed, 1 = executed failure, 2 = blocked.
+          $scriptPath = Join-Path $env:GITHUB_WORKSPACE 'scripts\verify_windows_phases_1_to_4.ps1'
+          powershell -NoProfile -ExecutionPolicy Bypass `
+            -File $scriptPath `
+            -RepoRoot $env:GITHUB_WORKSPACE
+          $rc = $LASTEXITCODE
+          Write-Host "Verifier exited with code: $rc"
+          exit $rc
+
+      - name: Publish Verifier Summary to GitHub Job Summary
+        if: always()
+        shell: pwsh
+        run: |
+          $logsRoot = Join-Path $env:GITHUB_WORKSPACE 'verification_logs'
+          $latestSummary = $null
+          if (Test-Path -LiteralPath $logsRoot -PathType Container) {
+            $latestSummary = Get-ChildItem -LiteralPath $logsRoot -Directory |
+              Sort-Object Name -Descending |
+              ForEach-Object { Join-Path $_.FullName 'summary.md' } |
+              Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+              Select-Object -First 1
+          }
+          if ($latestSummary) {
+            Get-Content -LiteralPath $latestSummary -Raw | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          } else {
+            @(
+              '## Sound Equilibrium — Windows Verification Summary',
+              '',
+              'No `verification_logs/windows_*/summary.md` file was produced before the job stopped. Inspect step logs above for the failure cause.'
+            ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          }
+
+      - name: Upload Windows Verifier Logs and Summaries
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-phases-1-to-4-verification-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: verification_logs/
+          retention-days: 30
+          if-no-files-found: warn

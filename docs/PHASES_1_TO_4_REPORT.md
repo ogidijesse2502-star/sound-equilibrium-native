@@ -1,10 +1,10 @@
-# Sound Equilibrium — Phases 1–4 Verification & Windows Readiness Report (Rev 8)
+# Sound Equilibrium — Phases 1–4 Verification & Windows Readiness Report (Rev 9)
 
 **Date:** 2026-11-27  
 **Repository:** `/home/user/sound_equilibrium`  
-**Overall Status:** **NOT end-to-end verified.** A Windows 10/11 host with Visual Studio 2022, Windows SDK, Flutter/Dart SDK, and physical audio devices is **not available** in this Linux `x86_64` sandbox. Linux-supported native engine checks ran and passed (including verified DSP stage ordering `input headroom → EQ → adaptive leveler → compressor → output trim → final limiter`); all Windows MSVC/DLL builds, Flutter SDK checks, and physical audio device tests remain **`pending`**.  
-**Windows Verification Harness:** `scripts/verify_windows_phases_1_to_4.ps1` (validates `-RepoRoot` before creating logs/artifacts, checks prerequisites, runs available native/Flutter commands with `0`/`1`/`2` exit-code contract, keeps DLL staging opt-in and gated on all native + Flutter Windows gates passing, never mutates Windows default audio devices, and outputs separate manual hardware checklists).  
-**Reference Files Integrity:** `/home/user/uploads/` (22 entries / 20 reference files) remains 100% untouched.  
+**Overall Status:** **NOT end-to-end verified.** A Windows 10/11 host with Visual Studio 2022, Windows SDK, Flutter/Dart SDK, and physical audio devices is **not available** in this Linux `x86_64` sandbox. Linux-supported native engine checks ran and passed (including verified DSP stage ordering `input headroom → EQ → adaptive leveler → compressor → output trim → final limiter`). A GitHub Actions Windows 2022 CI workflow (`.github/workflows/windows-verification.yml`) has been added to close the automated Windows/MSVC and Flutter verification gap once pushed to GitHub; **it has NOT yet executed on a GitHub Actions runner**, so all Windows MSVC/DLL builds, Flutter SDK checks, and physical audio device tests remain **`pending`**.  
+**Windows Verification Harness & CI:** `scripts/verify_windows_phases_1_to_4.ps1` + `.github/workflows/windows-verification.yml` (runs on `windows-2022` for `pull_request`, `push`, and `workflow_dispatch`; pinned Flutter `3.32.8`; invokes the verifier with `-RepoRoot` and DLL staging disabled; uploads `verification_logs/` artifacts and writes `summary.md` to the job summary even on failure; propagates verifier exit codes `0`/`1`/`2` visibly to the job result).  
+**Reference Files Integrity:** `/home/user/uploads/` (19 reference files) remains 100% untouched.  
 **Phase 5 Status:** **DISABLED / GATED** in both native code and Flutter capabilities.
 
 ---
@@ -71,14 +71,46 @@ powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\Downloads\verify_wind
 
 ---
 
-## 5. Concise Verified / Pending / Gated Status Table
+## 5. GitHub Actions Windows 2022 CI Workflow (Rev 9 — Added, Pending First CI Run)
 
-| Feature Area | Status | Basis (Runtime vs. Source Audit / Missing Target) |
+### Files Changed in Rev 9
+- `.github/workflows/windows-verification.yml` (new)
+- `docs/PHASES_1_TO_4_REPORT.md` (updated to Rev 9)
+
+### What `.github/workflows/windows-verification.yml` Runs
+- **Platform & Triggers:** Runs on `windows-2022` on `pull_request`, `push`, and `workflow_dispatch`, with read-only `permissions: contents: read`, zero secrets, zero deploy/publish steps, and concurrency cancellation for superseded PR runs.
+- **Pinned Flutter Version (`3.32.8`, `stable`, `x64`):** Repository had no prior CI workflow, `.fvmrc`, or `.flutter-version` file. `app/pubspec.yaml` specifies `sdk: '>=3.3.0 <4.0.0'` (`README.md`: Flutter 3.x / Dart 3.3+), while `app/lib/` uses `Color.withValues()` (Flutter `>= 3.27.0`) and `ThemeData.cardTheme: CardThemeData(...)` (Flutter `>= 3.32.0`). Flutter `3.32.8` bundles Dart `3.8.1`, satisfying every repository version constraint.
+- **Missing Runner Scaffold Handling (No Overwrite, No New Tests):** Because `app/windows/` and `app/web/` are not currently checked into Git, the workflow enables desktop/web targets and runs `flutter create --platforms ... --project-name sound_equilibrium --no-overwrite .` **only** for missing runner directories, immediately removing any auto-generated template `test/widget_test.dart` if it did not previously exist so existing code/tests are never overwritten and no new tests are added.
+- **Windows Verifier Execution (DLL Staging Disabled):** Invokes `powershell -NoProfile -ExecutionPolicy Bypass -File "$env:GITHUB_WORKSPACE\scripts\verify_windows_phases_1_to_4.ps1" -RepoRoot $env:GITHUB_WORKSPACE` **without** `-StageDllForRunner`. This executes all 8 automated checks in the script:
+  1. `01_cmake_configure` (`Visual Studio 17 2022` x64)
+  2. `02_cmake_build` (`Release`: `se_audio_engine.dll` + `se_native_tests.exe`)
+  3. `03_win_native_tests` (`.\build-win\Release\se_native_tests.exe`)
+  4. `04_flutter_pub_get`
+  5. `05_flutter_analyze`
+  6. `06_flutter_test`
+  7. `07_flutter_build_windows` (`flutter build windows --release`)
+  8. `08_flutter_build_web` (`flutter build web`)
+- **Failure Visibility & Artifact Preservation:** Propagates the verifier's exact exit code (`0` passed, `1` failed, `2` blocked) directly to the job result. Two `if: always()` post-steps append the latest `verification_logs/windows_*/summary.md` to `$env:GITHUB_STEP_SUMMARY` and upload the entire `verification_logs/` tree (`summary.md`, `summary.json`, `prerequisites.json`, `audio_inventory_*.txt`, and `01_*.log`–`08_*.log`) via `actions/upload-artifact@v4` (30-day retention), including on failure.
+- **Preserved Guarantees:** Read-only Windows audio device inventory only (never changes defaults), DLL staging disabled, zero secrets, Phase 5 disabled/gated, and physical-device checks `HW-A`/`HW-B`/`HW-C` explicitly separate and `PENDING`.
+
+### Validation Actually Performed in Rev 9 (Linux Sandbox)
+- **Workflow Static & YAML Validation (`passed` locally):** Parsed `.github/workflows/windows-verification.yml` with Python (`PyYAML` / structural checks) to verify valid YAML syntax, required triggers (`pull_request`, `push`, `workflow_dispatch`), `windows-2022` runner, pinned Flutter `3.32.8`, `-RepoRoot $env:GITHUB_WORKSPACE`, absence of `-StageDllForRunner` / secrets / deploy steps, `if: always()` artifact upload (`verification_logs/`) and `GITHUB_STEP_SUMMARY` publishing, and non-zero exit propagation.
+- **Native Engine & Verifier Continuity (`passed` locally):** Confirmed `/home/user/uploads/` remains untouched (19 files), no C++/Dart tests or engine files were altered in Rev 9 (Rev 8 Linux native suite + TSan + ASan/UBSan passed at `093609d`), and `scripts/verify_windows_phases_1_to_4.ps1` remains intact.
+- **NOT Executed Locally (`pending`):** GitHub Actions workflow execution on `windows-2022` (no push performed; requires pushing to GitHub or running on a Windows 10/11 host).
+
+---
+
+## 6. Concise Passed / Partial / Pending / Gated Status Table
+
+| Check / Feature Area | Status | Basis (Executed Evidence vs. Remaining Gate) |
 |---|---|---|
-| **Room Analyzer** | **partial** | **Verified (Linux `x86_64` runtime):** `se_fft.hpp` 4096-pt Hann FFT & relative dBFS math. **Pending:** `flutter analyze`/`flutter test` for `SystemProfile`/Markdown export and Windows physical mic capture. |
-| **Live mic processing** | **pending** | **Verified (Linux `x86_64` runtime):** portable DSP/EQ/level-only gate/resampler, synthetic clock-drift math (simulation only), and non-sanitizer scalar `operator new(size_t)` probe (`0` calls). **Source-audited only / Pending Windows:** `se_wasapi_adapter.cpp` MSVC build, Flutter desktop run, 30-min two-device hardware soak (`HW-A`), and unplug/reconnect (`HW-B`). |
-| **Physical output** | **pending** | **Source-audited only:** `IAudioRenderClient` + `StereoPullResampler` + non-RT `ClockDriftController`. **Pending:** Windows MSVC build & physical speaker/headphone verification (`HW-A`). |
-| **Microphone recording** | **partial** | **Verified (Linux `x86_64` runtime):** non-blocking SPSC WAV writer (`raw`/`processed`/`paired`, 16/24-bit), wait-free RT disconnect -> worker drain/finalization, overflow accounting, disk-failure partial-WAV preservation, Python FFI `wave`/`json`, TSan & ASan/UBSan. **Pending:** Windows mic recording & physical USB unplug (`HW-B`). |
-| **Loopback recording** | **pending** | **Source-audited only:** `SE_ROUTE_LOOPBACK_CAPTURE_ONLY` (`AUDCLNT_STREAMFLAGS_LOOPBACK`, structurally zero `IAudioRenderClient`/render path). **Pending:** Windows MSVC build & physical zero-echo verification (`HW-C`). |
-| **Web** | **unavailable / pending build** | `dart:ffi` does not run on Flutter Web; conditional imports route Web to `WebUnavailableAudioEngine` + temporary `MemoryWebStore` (**source-audited** via `grep`). `flutter build web` is **pending** Flutter SDK. |
-| **Phase 5** | **disabled/gated** | Strictly disabled in C++ (`se_win_is_phase5_virtual_route_enabled() == 0`, `SE_ROUTE_WINDOWS_VIRTUAL_BRIDGE_GATED` -> `SE_ERR_INVALID_STATE`) and Flutter (`wholeComputerLiveProcessing.supported == false`). |
+| **Linux Native C++17 Engine (`test`, `tsan`, `asan`, Python FFI)** | **passed** | Executed on Linux `x86_64` (`093609d`, `exit 0`): all 13 C++ tests (FFT, EQ, dynamics, trim-before-limiter order, Gentle/Balanced/Strong, synthetic drift math, SPSC WAV finalization/overflow/disk-fault, non-sanitizer scalar `operator new(size_t)` probe), Python FFI, TSan, and ASan/UBSan. |
+| **Workflow YAML & Static Policy Validation** | **passed** | Executed locally via Python parser & structural assertions on `.github/workflows/windows-verification.yml` (`exit 0`). |
+| **GitHub Actions `windows-2022` CI Run** | **pending** | Workflow added at `.github/workflows/windows-verification.yml`; **not yet executed** (no push performed). |
+| **Windows Native Build (`01_cmake_configure`, `02_cmake_build`, `03_win_native_tests`)** | **pending** | Source-audited; awaiting Windows 2022 CI or local Windows 10/11 VS 2022 run. |
+| **Flutter Automated Checks (`04_flutter_pub_get`, `05_flutter_analyze`, `06_flutter_test`, `07_flutter_build_windows`, `08_flutter_build_web`)** | **pending** | Source-audited (including Web `dart:ffi`/`dart:io` isolation); awaiting Flutter `3.32.8` on Windows 2022 CI or local Windows host. |
+| **Room Analyzer** | **partial** | Linux FFT math **passed**; Flutter unit tests & physical Windows mic capture **pending**. |
+| **Live Mic Processing & Physical Output** | **partial / pending** | Portable DSP/dynamics/order **passed** on Linux; Windows WASAPI MSVC build, Flutter desktop run, and physical hardware checks **pending**. |
+| **Recording (Mic & Loopback)** | **partial / pending** | Non-blocking SPSC WAV writer & finalization **passed** on Linux; Windows mic unplug (`HW-B`) and loopback capture-only zero-echo (`HW-C`) **pending**. |
+| **Physical Hardware Checks (`HW-A`, `HW-B`, `HW-C`)** | **pending** | 30-min two-device clock-drift soak (`HW-A`), USB mic unplug/reconnect during active WAV recording (`HW-B`), and selected-output loopback zero-echo check (`HW-C`) require physical Windows audio hardware (never automated by CI). |
+| **Phase 5 Whole-Computer Live Route** | **disabled/gated** | Strictly disabled in C++ (`se_win_is_phase5_virtual_route_enabled() == 0`, `SE_ROUTE_WINDOWS_VIRTUAL_BRIDGE_GATED` -> `SE_ERR_INVALID_STATE`) and Flutter (`wholeComputerLiveProcessing.supported == false`). |
