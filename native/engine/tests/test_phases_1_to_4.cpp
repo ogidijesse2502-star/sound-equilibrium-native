@@ -1134,11 +1134,18 @@ void test_wav_finalization_device_loss_overflow_and_disk_failure() {
 }
 
 /*
- * RT-Path Hygiene Verification (Linux x86_64):
- * Empirically verifies ZERO heap allocations during full RT audio processing
- * (10-band EQ + adaptive leveler + compressor + limiter + FFT tap + active paired WAV
- * ring tap + StereoStreamRing push + ClockDriftController ratio read + StereoPullResampler
- * + wait-free RT disconnect signal).
+ * RT-Path Scalar `operator new(size_t)` Interposition Probe (Linux x86_64, non-sanitizer build):
+ * Runtime coverage:
+ *   - Verifies 0 calls to global throwing scalar `operator new(std::size_t)` on the test thread
+ *     across 64 blocks of se_audio_engine_process_block() (10-band EQ, leveler, compressor,
+ *     limiter, FFT tap, paired WAV ring tap), StereoStreamRing::push_interleaved(),
+ *     ClockDriftController::effective_ratio(), StereoPullResampler::pull_from_ring(), and
+ *     se_recorder_signal_interrupted_rt() (including ELF-interposed calls in libse_audio_engine.so).
+ * Explicit non-coverage (verified by static/source audit rather than this runtime hook):
+ *   - Direct C allocator calls (malloc/calloc/realloc) inside libc/OS libraries,
+ *   - Over-aligned / array / nothrow `operator new` overloads,
+ *   - Windows-only code paths in se_wasapi_adapter.cpp (not compiled on Linux),
+ *   - Sanitizer builds (TSan/ASan disable this custom hook to preserve sanitizer interceptors).
  */
 void test_rt_path_zero_allocations() {
   SeAudioEngine* eng = se_audio_engine_create(48000, 2, 128);
@@ -1195,12 +1202,13 @@ void test_rt_path_zero_allocations() {
   assert(se_recorder_stop(eng, "audio_device_disconnected") == SE_OK);
   se_audio_engine_destroy(eng);
 
-  std::cout << "[PASS] rt_path_zero_allocations: 64 RT blocks (EQ+leveler+comp+lim+FFT+WAV tap+"
-            << "bridge+pull_resampler+RT interrupt) executed with "
+  std::cout << "[PASS] rt_path_scalar_new_probe: 64 RT blocks (EQ+leveler+comp+lim+FFT+WAV tap+"
+            << "bridge+pull_resampler+RT interrupt) triggered "
 #if SE_TEST_TRACK_RT_ALLOCS
-            << "0 heap allocations (interposed operator new verified)\n";
+            << "0 global scalar operator new(size_t) calls (non-sanitizer ELF interposition; "
+            << "does not intercept direct malloc/aligned-new or Windows WASAPI code)\n";
 #else
-            << "sanitizer-clean RT execution (custom operator new disabled under ASan/TSan)\n";
+            << "sanitizer-clean RT execution (scalar operator new hook disabled under ASan/TSan)\n";
 #endif
 }
 
