@@ -300,7 +300,8 @@ class LiveBalanceScreen extends StatelessWidget {
                     Wrap(
                       spacing: 10,
                       children: BalanceStrengthPreset.values.map((preset) {
-                        final isMatch = (working.balanceStrength - preset.defaultStrength).abs() < 0.05;
+                        final isMatch = working.levelerEnabled &&
+                            working.strengthPreset == preset;
                         return ChoiceChip(
                           label: Text(preset.label),
                           selected: isMatch,
@@ -452,10 +453,13 @@ class LiveBalanceScreen extends StatelessWidget {
             ),
             const SizedBox(height: 14),
 
-            // 10-Band EQ Slider Bank
+            // 10-Band EQ Slider Bank (with applied native biquad response curve)
             EqBarStrip(
               bandGainsDb: working.eqBandGainsDb,
               eqEnabled: working.eqEnabled,
+              evaluatedCurveDb: controller.evaluateWorkingEqCurveDb(
+                EqBarStrip.curveProbeFreqsHz,
+              ),
               onBandChanged: controller.updateEqBand,
             ),
             const SizedBox(height: 14),

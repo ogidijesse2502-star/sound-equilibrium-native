@@ -577,6 +577,140 @@ void test_phase2_combined_eq_comp_limiter_ac_chain() {
             << "), stereo 2:1 ratio preserved\n";
 }
 
+/*
+ * Phase 2 Signal-Order Verification:
+ *   input headroom -> EQ -> adaptive leveler -> compressor -> output trim -> final limiter.
+ * Proves output trim runs BEFORE the final safety limiter (limiter is strictly LAST):
+ *   1. With -0.5 dBFS input and -6.0 dB output trim, trimmed signal enters limiter at
+ *      -6.5 dBFS (< -1.0 dBFS ceiling), so limiter GR stays 0.0 dB (no premature squashing)
+ *      and output peak settles at -6.5 dBFS.
+ *   2. With 0.0 dB output trim and +6.0 dB headroom boost (+5.5 dBFS entering limiter),
+ *      final safety limiter clamps peak <= -1.0 dBFS with GR < -5.0 dB & preserves 2:1 stereo.
+ */
+void test_phase2_output_trim_before_final_limiter_order() {
+  SeAudioEngine* eng = se_audio_engine_create(48000, 2, 128);
+  assert(eng != nullptr);
+
+  SeDspConfig cfg{};
+  se_dsp_default_config(&cfg);
+  cfg.headroom_trim_db = 0.0f;
+  cfg.eq_enabled = 0u;
+  cfg.leveler_enabled = 0u;
+  cfg.comp_enabled = 0u;
+  cfg.limiter_enabled = 1u;
+  cfg.limiter_ceiling_dbfs = -1.0f;
+  cfg.output_trim_db = -6.0f;
+  assert(se_audio_engine_apply_config(eng, &cfg) == SE_OK);
+
+  const float amp_l = std::pow(10.0f, -0.5f / 20.0f); /* -0.5 dBFS (> -1.0 dBFS ceiling) */
+  const float amp_r = 0.5f * amp_l;
+  std::vector<float> in(256), out(256);
+
+  /* Settle trim smoother (~60 ms = 24 blocks) */
+  for (int b = 0; b < 40; ++b) {
+    for (uint32_t f = 0; f < 128; ++f) {
+      const float s = std::sin(2.0f * kPi * 1000.0f * static_cast<float>(b * 128 + f) / 48000.0f);
+      in[f * 2 + 0] = amp_l * s;
+      in[f * 2 + 1] = amp_r * s;
+    }
+    se_audio_engine_process_block(eng, in.data(), out.data(), 128);
+  }
+  SeMeterFrame mf1{};
+  assert(se_audio_engine_read_meters(eng, &mf1) == SE_OK);
+  /* Because output trim (-6 dB) is BEFORE final limiter, -0.5 - 6.0 = -6.5 dBFS < -1.0 ceiling */
+  assert(mf1.limiter_gr_db > -0.05f);
+  assert(std::fabs(mf1.output_peak_dbfs_l - (-6.5f)) < 0.35f);
+
+  /* Now drive +6 dB headroom with 0 dB output trim -> final limiter MUST clamp strictly to -1.0 dBFS */
+  cfg.headroom_trim_db = 6.0f;
+  cfg.output_trim_db = 0.0f;
+  assert(se_audio_engine_apply_config(eng, &cfg) == SE_OK);
+  const float ceil_lin = std::pow(10.0f, -1.0f / 20.0f);
+  for (int b = 0; b < 40; ++b) {
+    for (uint32_t f = 0; f < 128; ++f) {
+      const float s = std::sin(2.0f * kPi * 1000.0f * static_cast<float>(b * 128 + f) / 48000.0f);
+      in[f * 2 + 0] = amp_l * s;
+      in[f * 2 + 1] = amp_r * s;
+    }
+    se_audio_engine_process_block(eng, in.data(), out.data(), 128);
+    if (b >= 30) {
+      for (uint32_t f = 0; f < 128; ++f) {
+        const float al = std::fabs(out[f * 2 + 0]);
+        const float ar = std::fabs(out[f * 2 + 1]);
+        assert(al <= ceil_lin + 1e-4f);
+        assert(ar <= ceil_lin + 1e-4f);
+        if (ar > 1e-3f) {
+          assert(std::fabs((out[f * 2 + 0] / out[f * 2 + 1]) - 2.0f) < 1e-3f);
+        }
+      }
+    }
+  }
+  SeMeterFrame mf2{};
+  assert(se_audio_engine_read_meters(eng, &mf2) == SE_OK);
+  assert(mf2.limiter_gr_db < -5.0f);
+
+  se_audio_engine_destroy(eng);
+  std::cout << "[PASS] phase2_output_trim_before_final_limiter_order: trimmed(-6dB) lim_gr="
+            << mf1.limiter_gr_db << " dB (peak=" << mf1.output_peak_dbfs_l
+            << " dBFS); boosted(+6dB) lim_gr=" << mf2.limiter_gr_db
+            << " dB (ceiling held <= -1.0 dBFS, stereo 2:1 preserved)\n";
+}
+
+/*
+ * Phase 2 Balance Strength Verification:
+ * Proves Gentle (0.25/+4 dB) < Balanced (0.45/+6 dB) < Strong (0.70/+9 dB) produce
+ * measurably different audible signal gains on an active -30 dBFS source, stay bounded,
+ * preserve stereo L/R balance, and do not rise unboundedly during silence (-75 dBFS).
+ */
+void test_phase2_gentle_balanced_strong_audible_difference() {
+  auto measure_preset_gain_db = [](float strength, float max_boost, float max_cut,
+                                   float input_rms_dbfs) -> float {
+    SeAudioEngine* eng = se_audio_engine_create(48000, 2, 128);
+    assert(eng != nullptr);
+    SeDspConfig cfg{};
+    se_dsp_default_config(&cfg);
+    cfg.headroom_trim_db = 0.0f;
+    cfg.eq_enabled = 0u;
+    cfg.comp_enabled = 0u;
+    cfg.limiter_enabled = 1u;
+    cfg.leveler_enabled = 1u;
+    cfg.balance_strength = strength;
+    cfg.max_boost_db = max_boost;
+    cfg.max_cut_db = max_cut;
+    cfg.noise_gate_floor_dbfs = -50.0f;
+    assert(se_audio_engine_apply_config(eng, &cfg) == SE_OK);
+
+    const float peak = std::sqrt(2.0f) * std::pow(10.0f, input_rms_dbfs / 20.0f);
+    std::vector<float> in(256), out(256);
+    for (int b = 0; b < 600; ++b) { /* ~1.6 s steady settling */
+      for (uint32_t f = 0; f < 128; ++f) {
+        const float s = peak * std::sin(2.0f * kPi * 500.0f * static_cast<float>(b * 128 + f) / 48000.0f);
+        in[f * 2 + 0] = s;
+        in[f * 2 + 1] = 0.5f * s;
+      }
+      se_audio_engine_process_block(eng, in.data(), out.data(), 128);
+    }
+    SeMeterFrame mf{};
+    assert(se_audio_engine_read_meters(eng, &mf) == SE_OK);
+    se_audio_engine_destroy(eng);
+    return mf.leveler_gain_db;
+  };
+
+  const float g_gentle = measure_preset_gain_db(0.25f, 4.0f, 8.0f, -30.0f);
+  const float g_balanced = measure_preset_gain_db(0.45f, 6.0f, 12.0f, -30.0f);
+  const float g_strong = measure_preset_gain_db(0.70f, 9.0f, 16.0f, -30.0f);
+  const float g_silence = measure_preset_gain_db(0.70f, 9.0f, 16.0f, -75.0f);
+
+  assert(g_gentle > 2.5f && g_gentle <= 4.05f);
+  assert(g_balanced > g_gentle + 1.5f && g_balanced <= 6.05f);
+  assert(g_strong > g_balanced + 1.5f && g_strong <= 9.05f);
+  assert(std::fabs(g_silence) < 0.1f); /* Bounded / unity in silence */
+
+  std::cout << "[PASS] phase2_gentle_balanced_strong_audible_difference: gentle=" << g_gentle
+            << " dB < balanced=" << g_balanced << " dB < strong=" << g_strong
+            << " dB; silence(-75dBFS)=" << g_silence << " dB\n";
+}
+
 /* Phase 3: Six Factory Profiles & Atomic Live Switching */
 void test_phase3_factory_profiles() {
   SeAudioEngine* eng = se_audio_engine_create(48000, 2, 128);
@@ -1223,6 +1357,8 @@ int main() {
   test_phase2_dynamics_and_ab();
   test_phase2_leveler_room_noise_vs_gate();
   test_phase2_combined_eq_comp_limiter_ac_chain();
+  test_phase2_output_trim_before_final_limiter_order();
+  test_phase2_gentle_balanced_strong_audible_difference();
   test_stream_bridge_formats_resampler_and_ring();
   test_independent_clock_drift_long_run_synthetic();
   test_phase3_factory_profiles();

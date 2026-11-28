@@ -24,7 +24,7 @@ void sanitize_config(SeDspConfig& c) noexcept {
   c.bypass = c.bypass ? 1u : 0u;
   if (c.ab_mode > SE_AB_DRY_RAW) c.ab_mode = SE_AB_PROCESSED;
   c.headroom_trim_db = se::clampf(c.headroom_trim_db, -24.0f, 12.0f);
-  /* Post-limiter output trim is strictly attenuation-only so ceiling holds. */
+  /* Pre-limiter output trim is strictly attenuation-only in [-24.0, 0.0] dB. */
   c.output_trim_db = se::clampf(c.output_trim_db, -24.0f, 0.0f);
 
   c.eq_enabled = c.eq_enabled ? 1u : 0u;
@@ -595,8 +595,10 @@ SE_API void se_audio_engine_process_block(SeAudioEngine* engine,
       }
       const float comp_gain = engine->rt_dyn.step_compressor(post_lev_peak, cfg, sr);
 
-      /* Stage 5: Final peak safety limiter strictly AFTER all gain-adding stages */
-      const float pre_lim_gain = lev_gain * comp_gain;
+      /* Stage 5: Output trim (applied stereo-linked BEFORE final safety limiter) */
+      const float pre_lim_gain = lev_gain * comp_gain * engine->rt_out_trim_lin;
+
+      /* Stage 6: Final safety peak limiter strictly LAST in the real signal path */
       float pre_lim_peak = 0.0f;
       for (uint32_t c = 0; c < ch; ++c) {
         const float v = std::fabs(frame_eq[c] * pre_lim_gain);
@@ -604,8 +606,7 @@ SE_API void se_audio_engine_process_block(SeAudioEngine* engine,
       }
       const float lim_gain = engine->rt_dyn.step_limiter(pre_lim_peak, cfg, sr);
 
-      /* Stage 6: Attenuation-only output trim (<= 1.0) applied stereo-linked */
-      const float total_wet_gain = pre_lim_gain * lim_gain * engine->rt_out_trim_lin;
+      const float total_wet_gain = pre_lim_gain * lim_gain;
       float wet_sq = 0.0f;
       for (uint32_t c = 0; c < ch; ++c) {
         const float wy = frame_eq[c] * total_wet_gain;

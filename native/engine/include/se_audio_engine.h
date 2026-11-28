@@ -75,13 +75,13 @@ typedef enum SeRecSampleFormat {
  * Enforced sign & safety conventions:
  * - max_boost_db >= 0.0 (upward gain magnitude cap)
  * - max_cut_db   >= 0.0 (downward cut magnitude cap, applied as -max_cut_db)
- * - output_trim_db <= 0.0 (post-limiter attenuation only; cannot exceed ceiling)
+ * - output_trim_db <= 0.0 (pre-limiter attenuation only; limiter runs strictly last)
  */
 typedef struct SeDspConfig {
   uint32_t bypass;                          /* 0 = active, 1 = bit-exact unity dry bypass */
   uint32_t ab_mode;                         /* SeAbMode */
   float headroom_trim_db;                   /* Pre-EQ headroom trim [-24.0, +12.0] dB */
-  float output_trim_db;                     /* Post-limiter attenuation trim [-24.0, 0.0] dB */
+  float output_trim_db;                     /* Pre-limiter attenuation trim [-24.0, 0.0] dB */
 
   /* 10-band EQ: 31, 62, 125, 250, 500, 1k, 2k, 4k, 8k, 16k Hz */
   uint32_t eq_enabled;

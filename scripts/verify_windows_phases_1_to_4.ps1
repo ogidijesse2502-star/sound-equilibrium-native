@@ -20,8 +20,9 @@
   - Never enables or tests Phase 5 whole-computer virtual-endpoint processing.
   - Never marks skipped, blocked, or manual hardware checks as PASSED.
   - DLL staging is DISABLED by default, requires native build + native tests + Flutter
-    Windows build to ALL pass, and refuses to overwrite an existing destination DLL
-    unless explicitly instructed via -ExistingDllAction.
+    analyze + Flutter unit tests + Flutter Windows Release build to ALL pass, and
+    refuses to overwrite an existing destination DLL unless explicitly instructed via
+    -ExistingDllAction.
 
   EXIT CODES:
     0 = All required automated checks ran and PASSED (manual hardware checks remain
@@ -41,7 +42,8 @@
   Optional switch (DISABLED by default). When set, stages
   build-win\Release\se_audio_engine.dll beside
   app\build\windows\x64\runner\Release\sound_equilibrium.exe ONLY AFTER the native
-  build, native tests (se_native_tests.exe), and Flutter Windows Release build ALL pass.
+  build, native tests (se_native_tests.exe), Flutter analyze, Flutter unit tests, and
+  Flutter Windows Release build ALL pass.
 
 .PARAMETER ExistingDllAction
   Controls behavior when -StageDllForRunner is set and a destination se_audio_engine.dll
@@ -398,6 +400,8 @@ if (-not $canBuildWindowsNative) {
 Write-Section '3. Flutter Analysis, Unit Tests, Windows Desktop Build & Web Build'
 
 $appDir = Join-Path $ValidatedRepoRoot 'app'
+$flutterAnalyzePassed = $false
+$flutterTestPassed = $false
 $flutterWinBuildPassed = $false
 
 if (-not $flutterCmd) {
@@ -415,17 +419,19 @@ if (-not $flutterCmd) {
     -Arguments @('pub', 'get')
 
   if ($rcPub -eq 0) {
-    $null = Invoke-LoggedStep -Id '05_flutter_analyze' `
+    $rcAnalyze = Invoke-LoggedStep -Id '05_flutter_analyze' `
       -Name 'Flutter analyze' `
       -WorkingDirectory $appDir `
       -Executable $flutterCmd.Source `
       -Arguments @('analyze')
+    if ($rcAnalyze -eq 0) { $flutterAnalyzePassed = $true }
 
-    $null = Invoke-LoggedStep -Id '06_flutter_test' `
+    $rcTest = Invoke-LoggedStep -Id '06_flutter_test' `
       -Name 'Flutter unit tests' `
       -WorkingDirectory $appDir `
       -Executable $flutterCmd.Source `
       -Arguments @('test')
+    if ($rcTest -eq 0) { $flutterTestPassed = $true }
 
     if ($isWindowsHost) {
       $rcWin = Invoke-LoggedStep -Id '07_flutter_build_windows' `
@@ -469,10 +475,12 @@ $dllStagingResult = [ordered]@{
 
 if (-not $StageDllForRunner) {
   Write-Host '[INFO] DLL staging is disabled by default (-StageDllForRunner not specified).' -ForegroundColor DarkGray
-} elseif (-not ($nativeBuildPassed -and $nativeTestsPassed -and $flutterWinBuildPassed)) {
+} elseif (-not ($nativeBuildPassed -and $nativeTestsPassed -and $flutterAnalyzePassed -and $flutterTestPassed -and $flutterWinBuildPassed)) {
   $unmet = @()
   if (-not $nativeBuildPassed) { $unmet += 'native DLL build' }
   if (-not $nativeTestsPassed) { $unmet += 'native tests (se_native_tests.exe)' }
+  if (-not $flutterAnalyzePassed) { $unmet += 'Flutter analyze' }
+  if (-not $flutterTestPassed) { $unmet += 'Flutter unit tests' }
   if (-not $flutterWinBuildPassed) { $unmet += 'Flutter Windows Release build' }
   $dllStagingResult.status = 'PENDING'
   $dllStagingResult.note = 'Staging skipped because required gates did not all pass: ' + ($unmet -join ', ') + '.'

@@ -4,7 +4,7 @@
 /// Enforced sign invariants matching native/engine/include/se_audio_engine.h:
 /// - maxBoostDb >= 0.0 ([0.0, 12.0] dB)
 /// - maxCutDb   >= 0.0 ([0.0, 24.0] dB)
-/// - outputTrimDb <= 0.0 ([-24.0, 0.0] dB — attenuation-only post-limiter trim)
+/// - outputTrimDb <= 0.0 ([-24.0, 0.0] dB — attenuation-only pre-limiter trim; limiter runs strictly last)
 
 enum BalanceStrengthPreset {
   gentle('Gentle', 0.25, 4.0, 8.0),
@@ -96,9 +96,21 @@ class SoundProfile {
   final double limiterReleaseMs;
 
   BalanceStrengthPreset get strengthPreset {
-    if ((balanceStrength - 0.25).abs() < 0.04) return BalanceStrengthPreset.gentle;
-    if ((balanceStrength - 0.45).abs() < 0.04) return BalanceStrengthPreset.balanced;
-    if ((balanceStrength - 0.70).abs() < 0.04) return BalanceStrengthPreset.strong;
+    if ((balanceStrength - BalanceStrengthPreset.gentle.defaultStrength).abs() < 0.02 &&
+        (maxBoostDb - BalanceStrengthPreset.gentle.defaultMaxBoostDb).abs() < 0.25 &&
+        (maxCutDb - BalanceStrengthPreset.gentle.defaultMaxCutDb).abs() < 0.25) {
+      return BalanceStrengthPreset.gentle;
+    }
+    if ((balanceStrength - BalanceStrengthPreset.balanced.defaultStrength).abs() < 0.02 &&
+        (maxBoostDb - BalanceStrengthPreset.balanced.defaultMaxBoostDb).abs() < 0.25 &&
+        (maxCutDb - BalanceStrengthPreset.balanced.defaultMaxCutDb).abs() < 0.25) {
+      return BalanceStrengthPreset.balanced;
+    }
+    if ((balanceStrength - BalanceStrengthPreset.strong.defaultStrength).abs() < 0.02 &&
+        (maxBoostDb - BalanceStrengthPreset.strong.defaultMaxBoostDb).abs() < 0.25 &&
+        (maxCutDb - BalanceStrengthPreset.strong.defaultMaxCutDb).abs() < 0.25) {
+      return BalanceStrengthPreset.strong;
+    }
     return BalanceStrengthPreset.custom;
   }
 

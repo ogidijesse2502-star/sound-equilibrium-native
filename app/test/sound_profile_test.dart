@@ -57,5 +57,18 @@ void main() {
       expect(factory.isFactory, isTrue);
       expect(copy.dspEquals(factory), isTrue);
     });
+
+    test('strengthPreset distinguishes Gentle/Balanced/Strong from Custom cleanly', () {
+      final balanced = SoundProfile.factoryProfiles.first;
+      expect(balanced.strengthPreset, BalanceStrengthPreset.balanced);
+      final tweaked = balanced.copyWith(maxBoostDb: 10.0);
+      expect(tweaked.strengthPreset, BalanceStrengthPreset.custom);
+      final strong = balanced.copyWith(
+        balanceStrength: BalanceStrengthPreset.strong.defaultStrength,
+        maxBoostDb: BalanceStrengthPreset.strong.defaultMaxBoostDb,
+        maxCutDb: BalanceStrengthPreset.strong.defaultMaxCutDb,
+      );
+      expect(strong.strengthPreset, BalanceStrengthPreset.strong);
+    });
   });
 }

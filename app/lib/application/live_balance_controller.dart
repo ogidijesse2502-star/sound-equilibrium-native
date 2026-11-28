@@ -202,18 +202,32 @@ class LiveBalanceController extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Sets Balance Strength preset (Gentle / Balanced / Strong) independently of EQ bars.
-  /// Explicitly enables the adaptive leveler when the user selects an active strength preset
-  /// (for example, opting into Gentle leveling from Music / Natural where leveling defaults OFF).
+  /// Sets Balance Strength preset (Gentle / Balanced / Strong / Custom) independently of EQ bars.
+  /// Explicitly enables the adaptive leveler when the user selects an active strength preset.
+  /// Selecting Custom preserves the user's current custom dynamics values instead of overwriting them.
   void applyBalanceStrengthPreset(BalanceStrengthPreset preset) {
-    _workingProfile = _workingProfile.copyWith(
-      levelerEnabled: true,
-      balanceStrength: preset.defaultStrength,
-      maxBoostDb: preset.defaultMaxBoostDb,
-      maxCutDb: preset.defaultMaxCutDb,
-    );
+    if (preset == BalanceStrengthPreset.custom) {
+      _workingProfile = _workingProfile.copyWith(levelerEnabled: true);
+    } else {
+      _workingProfile = _workingProfile.copyWith(
+        levelerEnabled: true,
+        balanceStrength: preset.defaultStrength,
+        maxBoostDb: preset.defaultMaxBoostDb,
+        maxCutDb: preset.defaultMaxCutDb,
+      );
+    }
     _pushStateToNative();
     notifyListeners();
+  }
+
+  /// Evaluates the exact applied 10-band biquad EQ transfer curve (in dB) for the
+  /// current working profile via the native engine gateway so the visible EQ curve
+  /// matches the applied DSP filter bank.
+  List<double> evaluateWorkingEqCurveDb(List<double> freqsHz) {
+    if (!_workingProfile.eqEnabled) {
+      return List<double>.filled(freqsHz.length, 0.0);
+    }
+    return _engine.evaluateEqCurveDb(_workingProfile, freqsHz);
   }
 
   void updateEqBand(int bandIndex, double gainDb) {
