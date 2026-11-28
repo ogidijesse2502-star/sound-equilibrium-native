@@ -30,34 +30,70 @@ class LiveBalanceScreen extends StatelessWidget {
           padding: const EdgeInsets.all(20),
           children: [
             // Header + Primary Live Controls
-            Row(
+            Wrap(
+              spacing: 12,
+              runSpacing: 10,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              alignment: WrapAlignment.spaceBetween,
               children: [
                 const Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      'Live Balance & Sound Profiles (Phases 2 & 3)',
+                      'Live Balance & Sound Profiles',
                       style: TextStyle(fontSize: 22, fontWeight: FontWeight.w700),
                     ),
                     SizedBox(height: 2),
                     Text(
-                      '10-Band EQ + Bounded Adaptive Leveler + Stereo Compressor + Post-Gain Safety Limiter',
+                      '10-Band EQ + Bounded Adaptive Leveler + Stereo Compressor + Output Trim + Final Safety Limiter',
                       style: TextStyle(fontSize: 13, color: AppTheme.textSecondary),
                     ),
                   ],
                 ),
-                const Spacer(),
-                FilledButton.icon(
-                  style: FilledButton.styleFrom(
-                    backgroundColor: controller.isRunning ? AppTheme.accentRed : AppTheme.accentTeal,
-                  ),
-                  icon: Icon(controller.isRunning ? Icons.stop : Icons.play_arrow),
-                  label: Text(controller.isRunning ? 'Stop Engine' : 'Start Live Engine'),
-                  onPressed: !caps.nativeTestSignalDsp.supported
-                      ? null
-                      : (controller.isRunning
-                          ? controller.stopLiveEngine
-                          : controller.startLiveEngine),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 8,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Chip(
+                      avatar: Icon(
+                        controller.isRunning
+                            ? (controller.bypass ? Icons.power_off : Icons.graphic_eq)
+                            : Icons.stop_circle_outlined,
+                        size: 16,
+                        color: controller.isRunning
+                            ? (controller.bypass ? AppTheme.accentAmber : AppTheme.accentTeal)
+                            : AppTheme.textSecondary,
+                      ),
+                      label: Text(
+                        controller.status.label,
+                        style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                      ),
+                    ),
+                    OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: controller.bypass ? AppTheme.accentAmber : AppTheme.textPrimary,
+                        side: BorderSide(
+                          color: controller.bypass ? AppTheme.accentAmber : AppTheme.borderSubtle,
+                        ),
+                      ),
+                      icon: Icon(controller.bypass ? Icons.power_off : Icons.bolt, size: 18),
+                      label: Text(controller.bypass ? 'Bypass ON' : 'Bypass'),
+                      onPressed: () => controller.setBypass(!controller.bypass),
+                    ),
+                    FilledButton.icon(
+                      style: FilledButton.styleFrom(
+                        backgroundColor: controller.isRunning ? AppTheme.accentRed : AppTheme.accentTeal,
+                      ),
+                      icon: Icon(controller.isRunning ? Icons.stop : Icons.play_arrow),
+                      label: Text(controller.isRunning ? 'Stop Engine' : 'Start Live Engine'),
+                      onPressed: !controller.canStartSelectedRoute
+                          ? null
+                          : (controller.isRunning
+                              ? controller.stopLiveEngine
+                              : controller.startLiveEngine),
+                    ),
+                  ],
                 ),
               ],
             ),
@@ -285,20 +321,33 @@ class LiveBalanceScreen extends StatelessWidget {
                   children: [
                     Row(
                       children: [
-                        const Text(
-                          'Dynamic Balance Strength (Loudness Leveler & Dynamics — Distinct from Tone EQ)',
-                          style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+                        const Expanded(
+                          child: Text(
+                            'Automatic Dynamic Balancing (Leveler & Dynamics — Distinct from Tone EQ)',
+                            style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+                          ),
                         ),
-                        const Spacer(),
                         Text(
-                          'Strength: ${(working.balanceStrength * 100).round()}%  |  +${working.maxBoostDb.toStringAsFixed(0)} / -${working.maxCutDb.toStringAsFixed(0)} dB',
-                          style: const TextStyle(fontSize: 12, color: AppTheme.accentTeal, fontFamily: 'monospace'),
+                          working.levelerEnabled
+                              ? 'Strength: ${(working.balanceStrength * 100).round()}%  |  +${working.maxBoostDb.toStringAsFixed(0)} / -${working.maxCutDb.toStringAsFixed(0)} dB'
+                              : 'Auto Balancing Off (Tone EQ Only)',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: working.levelerEnabled ? AppTheme.accentTeal : AppTheme.textSecondary,
+                            fontFamily: 'monospace',
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Switch(
+                          value: working.levelerEnabled,
+                          onChanged: controller.setLevelerEnabled,
                         ),
                       ],
                     ),
                     const SizedBox(height: 10),
                     Wrap(
                       spacing: 10,
+                      runSpacing: 8,
                       children: BalanceStrengthPreset.values.map((preset) {
                         final isMatch = working.levelerEnabled &&
                             working.strengthPreset == preset;
@@ -309,6 +358,51 @@ class LiveBalanceScreen extends StatelessWidget {
                         );
                       }).toList(),
                     ),
+                    if (working.levelerEnabled) ...[
+                      const SizedBox(height: 10),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: _InlineBalanceSlider(
+                              label: 'Custom Strength',
+                              valueText: '${(working.balanceStrength * 100).round()}%',
+                              value: working.balanceStrength,
+                              min: 0.0,
+                              max: 1.0,
+                              onChanged: (v) => controller.updateWorkingProfile(
+                                working.copyWith(balanceStrength: v),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: _InlineBalanceSlider(
+                              label: 'Max Boost',
+                              valueText: '+${working.maxBoostDb.toStringAsFixed(1)} dB',
+                              value: working.maxBoostDb,
+                              min: 0.0,
+                              max: 12.0,
+                              onChanged: (v) => controller.updateWorkingProfile(
+                                working.copyWith(maxBoostDb: v),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: _InlineBalanceSlider(
+                              label: 'Max Cut',
+                              valueText: '-${working.maxCutDb.toStringAsFixed(1)} dB',
+                              value: working.maxCutDb,
+                              min: 0.0,
+                              max: 24.0,
+                              onChanged: (v) => controller.updateWorkingProfile(
+                                working.copyWith(maxCutDb: v),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
                   ],
                 ),
               ),
@@ -461,6 +555,8 @@ class LiveBalanceScreen extends StatelessWidget {
                 EqBarStrip.curveProbeFreqsHz,
               ),
               onBandChanged: controller.updateEqBand,
+              onToggleEq: controller.setEqEnabled,
+              onResetFlat: controller.resetEqFlat,
             ),
             const SizedBox(height: 14),
 
@@ -505,5 +601,54 @@ class LiveBalanceScreen extends StatelessWidget {
     if (result != null && result.trim().isNotEmpty) {
       await controller.saveCurrentAsCustomProfile(name: result.trim());
     }
+  }
+}
+
+class _InlineBalanceSlider extends StatelessWidget {
+  const _InlineBalanceSlider({
+    required this.label,
+    required this.valueText,
+    required this.value,
+    required this.min,
+    required this.max,
+    required this.onChanged,
+  });
+
+  final String label;
+  final String valueText;
+  final double value;
+  final double min;
+  final double max;
+  final ValueChanged<double> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Text(label, style: const TextStyle(fontSize: 11, color: AppTheme.textSecondary)),
+            const Spacer(),
+            Text(
+              valueText,
+              style: const TextStyle(fontSize: 11, fontFamily: 'monospace', color: AppTheme.textPrimary),
+            ),
+          ],
+        ),
+        SliderTheme(
+          data: SliderTheme.of(context).copyWith(
+            trackHeight: 3,
+            thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 7),
+          ),
+          child: Slider(
+            value: value.clamp(min, max),
+            min: min,
+            max: max,
+            onChanged: onChanged,
+          ),
+        ),
+      ],
+    );
   }
 }

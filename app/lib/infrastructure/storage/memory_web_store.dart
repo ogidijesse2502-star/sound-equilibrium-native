@@ -59,4 +59,7 @@ class MemoryWebStore implements AppStore {
 
   @override
   Future<List<RecordingRecord>> scanRecordingLibrary() async => const [];
+
+  @override
+  Future<void> deleteRecording(RecordingRecord record) async {}
 }

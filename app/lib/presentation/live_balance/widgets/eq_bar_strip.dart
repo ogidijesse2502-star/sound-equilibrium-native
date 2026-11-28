@@ -16,6 +16,8 @@ class EqBarStrip extends StatelessWidget {
     required this.bandGainsDb,
     required this.eqEnabled,
     required this.onBandChanged,
+    this.onToggleEq,
+    this.onResetFlat,
     this.evaluatedCurveDb,
     this.compact = false,
   });
@@ -23,6 +25,8 @@ class EqBarStrip extends StatelessWidget {
   final List<double> bandGainsDb;
   final bool eqEnabled;
   final void Function(int bandIndex, double gainDb)? onBandChanged;
+  final ValueChanged<bool>? onToggleEq;
+  final VoidCallback? onResetFlat;
   final List<double>? evaluatedCurveDb;
   final bool compact;
 
@@ -76,18 +80,33 @@ class EqBarStrip extends StatelessWidget {
         children: [
           Row(
             children: [
-              const Text(
-                '10-Band Tone EQ (±12 dB) — Matches Applied Native Biquad Filter Bank',
-                style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: AppTheme.textPrimary),
+              const Expanded(
+                child: Text(
+                  '10-Band Tone EQ (±12 dB) — Matches Applied Native Biquad Filter Bank',
+                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: AppTheme.textPrimary),
+                ),
               ),
-              const Spacer(),
+              if (onResetFlat != null)
+                TextButton.icon(
+                  onPressed: eqEnabled ? onResetFlat : null,
+                  icon: const Icon(Icons.horizontal_rule, size: 15),
+                  label: const Text('Flat', style: TextStyle(fontSize: 12)),
+                ),
+              const SizedBox(width: 6),
               Text(
-                eqEnabled ? 'EQ Active' : 'EQ Disabled',
+                eqEnabled ? 'EQ On' : 'EQ Off',
                 style: TextStyle(
                   fontSize: 12,
                   color: eqEnabled ? AppTheme.accentTeal : AppTheme.textSecondary,
                 ),
               ),
+              if (onToggleEq != null) ...[
+                const SizedBox(width: 4),
+                Switch(
+                  value: eqEnabled,
+                  onChanged: onToggleEq,
+                ),
+              ],
             ],
           ),
           if (evaluatedCurveDb != null && evaluatedCurveDb!.length >= 2) ...[

@@ -1,6 +1,7 @@
 # Build artifacts
 build/
 build-win/
+dist/
 verification_logs/
 *.so
 *.dll

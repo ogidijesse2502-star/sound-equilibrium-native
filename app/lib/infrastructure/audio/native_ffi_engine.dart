@@ -288,13 +288,25 @@ class NativeFfiAudioEngine implements AudioEngineGateway {
 
   void _tryLoad(String? overridePath) {
     try {
-      final libName = overridePath ??
-          (Platform.isWindows
-              ? 'se_audio_engine.dll'
-              : Platform.isMacOS
-                  ? 'libse_audio_engine.dylib'
-                  : 'libse_audio_engine.so');
-      final lib = DynamicLibrary.open(libName);
+      final baseName = Platform.isWindows
+          ? 'se_audio_engine.dll'
+          : Platform.isMacOS
+              ? 'libse_audio_engine.dylib'
+              : 'libse_audio_engine.so';
+
+      DynamicLibrary? loaded;
+      if (overridePath != null && overridePath.isNotEmpty) {
+        loaded = DynamicLibrary.open(overridePath);
+      } else {
+        final exeDir = File(Platform.resolvedExecutable).parent.path;
+        final besideExe = '$exeDir${Platform.pathSeparator}$baseName';
+        if (File(besideExe).existsSync()) {
+          loaded = DynamicLibrary.open(besideExe);
+        } else {
+          loaded = DynamicLibrary.open(baseName);
+        }
+      }
+      final lib = loaded;
       final abiFn = lib.lookupFunction<Uint32 Function(), int Function()>(
         'se_audio_engine_abi_version',
       );

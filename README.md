@@ -24,16 +24,27 @@ cd native/engine
 make clean && make test && make tsan && make asan
 ```
 
-## Building on Windows 10/11 (Pending Windows Hardware Verification)
+## Building & Packaging the Runnable Windows 10/11 App
 
+Prerequisites on your Windows 10/11 (x64) laptop:
+- **Flutter SDK 3.32.x** (`stable`, `flutter\bin` in `PATH`)
+- **Visual Studio 2022** with the **"Desktop development with C++"** workload and Windows 10/11 SDK
+
+Build and package the self-contained app (automatically builds `sound_equilibrium.exe` and bundles `se_audio_engine.dll`):
 ```powershell
-# 1. Build native C++17 engine + WASAPI adapter
-cmake -S native/platform/windows -B build-win -G "Visual Studio 17 2022" -A x64
-cmake --build build-win --config Release
+powershell -ExecutionPolicy Bypass -File .\scripts\build_windows_app.ps1
+```
+Pass `-Launch` to start the packaged app immediately after building:
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\build_windows_app.ps1 -Launch
+```
+Packaged output:
+- Runnable folder: `dist\SoundEquilibrium-windows-x64\sound_equilibrium.exe` (with `se_audio_engine.dll`, `flutter_windows.dll`, and `data\`)
+- Portable archive: `dist\SoundEquilibrium-windows-x64.zip`
 
-# 2. Run Flutter unit tests & launch desktop app
+For iterative development with hot reload:
+```powershell
 cd app
 flutter pub get
-flutter test
 flutter run -d windows
 ```

@@ -40,20 +40,23 @@ target_link_libraries(se_audio_engine PRIVATE
 )
 
 # Optional Windows native engine verification binary (portable DSP/FFT/drift/WAV tests)
-add_executable(se_native_tests
-  ../../engine/tests/test_phases_1_to_4.cpp
-)
+option(SE_BUILD_NATIVE_TESTS "Build standalone Windows native engine verification tests" ON)
+if(SE_BUILD_NATIVE_TESTS)
+  add_executable(se_native_tests
+    ../../engine/tests/test_phases_1_to_4.cpp
+  )
 
-target_include_directories(se_native_tests PRIVATE
-  ../../engine/include
-  ../../engine/src
-)
+  target_include_directories(se_native_tests PRIVATE
+    ../../engine/include
+    ../../engine/src
+  )
 
-target_compile_definitions(se_native_tests PRIVATE
-  NOMINMAX
-  _CRT_SECURE_NO_WARNINGS
-)
+  target_compile_definitions(se_native_tests PRIVATE
+    NOMINMAX
+    _CRT_SECURE_NO_WARNINGS
+  )
 
-target_link_libraries(se_native_tests PRIVATE
-  se_audio_engine
-)
+  target_link_libraries(se_native_tests PRIVATE
+    se_audio_engine
+  )
+endif()

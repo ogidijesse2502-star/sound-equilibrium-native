@@ -8,16 +8,19 @@ enum AudioDeviceKind {
 enum AudioPermissionState { unknown, granted, denied, permanentlyDenied }
 
 enum AudioRouteStatus {
-  idle,
-  connecting,
-  running,
-  bypassed,
-  silenceDetected,
-  deviceDisconnected,
-  recovering,
-  noDevice,
-  permissionDenied,
-  error,
+  idle('Stopped'),
+  connecting('Connecting...'),
+  running('Live Processing Active'),
+  bypassed('BYPASSED (Dry Pass-Through)'),
+  silenceDetected('Silence Detected'),
+  deviceDisconnected('Device Disconnected'),
+  recovering('Recovering...'),
+  noDevice('No Device Selected'),
+  permissionDenied('Permission Denied'),
+  error('Error');
+
+  const AudioRouteStatus(this.label);
+  final String label;
 }
 
 enum NativeStreamState {

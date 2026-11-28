@@ -146,4 +146,21 @@ class LocalJsonStore implements AppStore {
     records.sort((a, b) => b.startedAtUtc.compareTo(a.startedAtUtc));
     return records;
   }
+
+  @override
+  Future<void> deleteRecording(RecordingRecord record) async {
+    final candidates = <String>[
+      p.join(record.directoryPath, '${record.baseFilename}.meta.json'),
+      if (record.rawWavName != null && record.rawWavName!.isNotEmpty)
+        p.join(record.directoryPath, record.rawWavName!),
+      if (record.processedWavName != null && record.processedWavName!.isNotEmpty)
+        p.join(record.directoryPath, record.processedWavName!),
+    ];
+    for (final filePath in candidates) {
+      final f = File(filePath);
+      if (await f.exists()) {
+        await f.delete();
+      }
+    }
+  }
 }

@@ -19,8 +19,14 @@ class LiveBalanceController extends ChangeNotifier {
     required this.engine,
     required this.store,
     required this.capabilities,
-  }) : _workingProfile = SoundProfile.factoryProfiles.first,
-       _selectedProfile = SoundProfile.factoryProfiles.first {
+  })  : _routeMode = capabilities.liveMicBalancing.supported
+            ? LiveRouteMode.micMonitor
+            : LiveRouteMode.testSignal,
+        _workingProfile = SoundProfile.factoryProfiles.first,
+        _selectedProfile = SoundProfile.factoryProfiles.first {
+    if (!engine.isNativeLoaded && engine.loadError != null) {
+      _statusMessage = engine.loadError;
+    }
     _meterSub = engine.meterStream.listen((frame) {
       _meters = frame;
       if (engine.hasPlatformDeviceStreams && _routeMode != LiveRouteMode.testSignal) {
@@ -47,10 +53,11 @@ class LiveBalanceController extends ChangeNotifier {
   List<AudioDevice> _devices = const [];
   AudioDevice? _selectedInput;
   AudioDevice? _selectedOutput;
-  LiveRouteMode _routeMode = LiveRouteMode.testSignal;
+  LiveRouteMode _routeMode;
   AudioRouteStatus _status = AudioRouteStatus.idle;
   String? _statusMessage;
   StreamHealthStats _streamHealth = const StreamHealthStats();
+  bool _hasInitializedOutput = false;
 
   List<SoundProfile> _customProfiles = const [];
   SoundProfile _selectedProfile;
@@ -84,6 +91,15 @@ class LiveBalanceController extends ChangeNotifier {
   MeterSnapshot get meters => _meters;
   bool get isRunning => _status == AudioRouteStatus.running || _status == AudioRouteStatus.bypassed;
 
+  bool get canStartSelectedRoute {
+    return switch (_routeMode) {
+      LiveRouteMode.testSignal => capabilities.nativeTestSignalDsp.supported,
+      LiveRouteMode.micMonitor => capabilities.liveMicBalancing.supported,
+      LiveRouteMode.loopbackCaptureOnly => capabilities.loopbackCaptureOnly.supported,
+      LiveRouteMode.windowsWholeComputerGated => false,
+    };
+  }
+
   Future<void> initialize() async {
     _customProfiles = await store.loadCustomSoundProfiles();
     await refreshDevices();
@@ -96,7 +112,11 @@ class LiveBalanceController extends ChangeNotifier {
     if (_selectedInput == null || !inputDevices.any((d) => d.id == _selectedInput!.id)) {
       _selectedInput = inputDevices.where((d) => d.isDefault).firstOrNull ?? inputDevices.firstOrNull;
     }
-    if (_selectedOutput != null && !outputDevices.any((d) => d.id == _selectedOutput!.id)) {
+    if (!_hasInitializedOutput) {
+      // Pre-select the current Windows default output (read-only; never changes OS defaults).
+      _selectedOutput = outputDevices.where((d) => d.isDefault).firstOrNull ?? outputDevices.firstOrNull;
+      _hasInitializedOutput = true;
+    } else if (_selectedOutput != null && !outputDevices.any((d) => d.id == _selectedOutput!.id)) {
       _selectedOutput = null;
     }
     notifyListeners();
@@ -127,7 +147,13 @@ class LiveBalanceController extends ChangeNotifier {
       notifyListeners();
       return;
     }
+    if (isRunning && mode != _routeMode) {
+      unawaited(stopLiveEngine());
+    }
     _routeMode = mode;
+    if (mode == LiveRouteMode.loopbackCaptureOnly && _selectedOutput == null) {
+      _selectedOutput = outputDevices.where((d) => d.isDefault).firstOrNull ?? outputDevices.firstOrNull;
+    }
     _statusMessage = null;
     notifyListeners();
   }
@@ -220,6 +246,26 @@ class LiveBalanceController extends ChangeNotifier {
     notifyListeners();
   }
 
+  void setLevelerEnabled(bool enabled) {
+    _workingProfile = _workingProfile.copyWith(levelerEnabled: enabled);
+    _pushStateToNative();
+    notifyListeners();
+  }
+
+  void setEqEnabled(bool enabled) {
+    _workingProfile = _workingProfile.copyWith(eqEnabled: enabled);
+    _pushStateToNative();
+    notifyListeners();
+  }
+
+  void resetEqFlat() {
+    _workingProfile = _workingProfile.copyWith(
+      eqBandGainsDb: List<double>.filled(SoundProfile.eqBandCount, 0.0),
+    );
+    _pushStateToNative();
+    notifyListeners();
+  }
+
   /// Evaluates the exact applied 10-band biquad EQ transfer curve (in dB) for the
   /// current working profile via the native engine gateway so the visible EQ curve
   /// matches the applied DSP filter bank.
@@ -227,7 +273,7 @@ class LiveBalanceController extends ChangeNotifier {
     if (!_workingProfile.eqEnabled) {
       return List<double>.filled(freqsHz.length, 0.0);
     }
-    return _engine.evaluateEqCurveDb(_workingProfile, freqsHz);
+    return engine.evaluateEqCurveDb(_workingProfile, freqsHz);
   }
 
   void updateEqBand(int bandIndex, double gainDb) {

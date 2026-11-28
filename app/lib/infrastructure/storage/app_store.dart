@@ -28,4 +28,5 @@ abstract class AppStore {
   Future<void> saveCustomSoundProfiles(List<SoundProfile> customProfiles);
 
   Future<List<RecordingRecord>> scanRecordingLibrary();
+  Future<void> deleteRecording(RecordingRecord record);
 }
