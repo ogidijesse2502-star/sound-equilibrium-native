@@ -1439,7 +1439,9 @@ int main() {
   test_rt_path_zero_allocations();
 #ifdef _WIN32
   test_phase5_requires_explicit_consent_and_endpoint_ids();
+  std::cout << "ALL NATIVE ENGINE TESTS PASSED (including Phase 5 API guard)\n";
+#else
+  std::cout << "ALL PHASES 1-4 NATIVE ENGINE TESTS PASSED\n";
 #endif
-  std::cout << "ALL NATIVE ENGINE TESTS PASSED (Phase 5 API guard tested on Windows)\n";
   return 0;
 }
