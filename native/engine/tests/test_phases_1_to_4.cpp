@@ -1,5 +1,8 @@
 #include "se_audio_engine.h"
 #include "se_stream_bridge.hpp"
+#ifdef _WIN32
+#include "se_wasapi_adapter.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -10,11 +13,25 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <filesystem>
 #include <iostream>
 #include <new>
 #include <string>
 #include <thread>
 #include <vector>
+
+// Keep native verification assertions active in every build configuration.
+// MSVC Release defines NDEBUG; the standard assert macro would otherwise
+// compile out both checks and any analyzer calls embedded in assert(...).
+#undef assert
+#define assert(expression)                                                     \
+  do {                                                                         \
+    if (!(expression)) {                                                       \
+      std::fprintf(stderr, "Assertion failed: %s (%s:%d)\n", #expression,   \
+                   __FILE__, __LINE__);                                        \
+      std::abort();                                                            \
+    }                                                                          \
+  } while (false)
 
 #if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__) && !defined(_MSC_VER)
 #define SE_TEST_TRACK_RT_ALLOCS 1
@@ -44,6 +61,17 @@ __attribute__((noinline)) void operator delete(void* p, std::size_t) noexcept {
 #endif
 
 namespace {
+
+namespace fs = std::filesystem;
+
+std::string make_test_output_dir(const char* name) {
+  const fs::path dir = fs::temp_directory_path() / name;
+  std::error_code ec;
+  fs::create_directories(dir, ec);
+  assert(!ec);
+  assert(fs::is_directory(dir));
+  return dir.string();
+}
 
 constexpr float kPi = 3.14159265358979323846f;
 
@@ -775,9 +803,7 @@ void test_phase4_recording_and_concurrency() {
   assert(se_audio_engine_set_meter_callback(eng, on_meter_frame, nullptr, 20) == SE_OK);
   assert(se_audio_engine_start_test_signal(eng) == SE_OK);
 
-  const std::string out_dir = "/tmp/se_phase4_test_rec";
-  std::string mkdir_cmd = "mkdir -p " + out_dir;
-  assert(std::system(mkdir_cmd.c_str()) == 0);
+  const std::string out_dir = make_test_output_dir("se_phase4_test_rec");
 
   SeRecordingRequest req{};
   req.output_dir = out_dir.c_str();
@@ -813,13 +839,24 @@ void test_phase4_recording_and_concurrency() {
   assert(se_recorder_pause(eng) == SE_OK);
   std::this_thread::sleep_for(std::chrono::milliseconds(100));
   assert(se_recorder_resume(eng) == SE_OK);
-  std::this_thread::sleep_for(std::chrono::milliseconds(250));
+  /*
+   * Wait for the same minimum recorded-frame invariant rather than assuming
+   * Windows and Linux schedule the test-signal worker at identical rates.
+   * The deadline is bounded; the required >10,000-frame assertion is unchanged.
+   */
+  const auto frame_deadline = std::chrono::steady_clock::now() +
+                              std::chrono::seconds(3);
+  SeRecordingStatus st{};
+  do {
+    assert(se_recorder_get_status(eng, &st) == SE_OK);
+    if (st.frames_written > 10000u) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  } while (std::chrono::steady_clock::now() < frame_deadline);
 
   done.store(true, std::memory_order_release);
   ui_stress.join();
 
   assert(se_recorder_stop(eng, nullptr) == SE_OK);
-  SeRecordingStatus st{};
   assert(se_recorder_get_status(eng, &st) == SE_OK);
   assert(st.active == 0u);
   assert(st.frames_written > 10000u);
@@ -1063,9 +1100,7 @@ void test_independent_clock_drift_long_run_synthetic() {
  *     patched headers & .meta.json reporting writeError + partialFilePreserved.
  */
 void test_wav_finalization_device_loss_overflow_and_disk_failure() {
-  const std::string out_dir = "/tmp/se_phase4_fault_rec";
-  std::string mkdir_cmd = "mkdir -p " + out_dir;
-  assert(std::system(mkdir_cmd.c_str()) == 0);
+  const std::string out_dir = make_test_output_dir("se_phase4_fault_rec");
 
   auto verify_wav_strict = [](const std::string& path, uint32_t expected_block_align,
                               uint32_t& out_data_bytes) {
@@ -1311,8 +1346,7 @@ void test_rt_path_zero_allocations() {
   assert(se_profile_get_factory_preset(SE_PROFILE_SPEECH_PODCAST, &speech) == SE_OK);
   assert(se_audio_engine_apply_config(eng, &speech) == SE_OK);
 
-  const std::string out_dir = "/tmp/se_rt_alloc_test";
-  assert(std::system(("mkdir -p " + out_dir).c_str()) == 0);
+  const std::string out_dir = make_test_output_dir("se_rt_alloc_test");
 
   SeRecordingRequest req{};
   req.output_dir = out_dir.c_str();
@@ -1368,6 +1402,22 @@ void test_rt_path_zero_allocations() {
 #endif
 }
 
+#ifdef _WIN32
+void test_phase5_requires_explicit_consent_and_endpoint_ids() {
+  SeWinStreamConfig cfg{};
+  cfg.route_mode = SE_ROUTE_WINDOWS_VIRTUAL_BRIDGE_GATED;
+  auto* opaque_engine = reinterpret_cast<SeAudioEngine*>(static_cast<uintptr_t>(1u));
+
+  // Both failures must occur before the adapter dereferences or starts the engine.
+  cfg.whole_computer_consent = 0u;
+  assert(se_win_stream_start(opaque_engine, &cfg) == SE_ERR_INVALID_STATE);
+
+  cfg.whole_computer_consent = 1u;
+  assert(se_win_stream_start(opaque_engine, &cfg) == SE_ERR_INVALID_STATE);
+  std::cout << "[PASS] phase5_native_start_requires_consent_and_explicit_endpoint_ids\n";
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -1387,6 +1437,11 @@ int main() {
   test_phase4_recording_and_concurrency();
   test_wav_finalization_device_loss_overflow_and_disk_failure();
   test_rt_path_zero_allocations();
+#ifdef _WIN32
+  test_phase5_requires_explicit_consent_and_endpoint_ids();
+  std::cout << "ALL NATIVE ENGINE TESTS PASSED (including Phase 5 API guard)\n";
+#else
   std::cout << "ALL PHASES 1-4 NATIVE ENGINE TESTS PASSED\n";
+#endif
   return 0;
 }

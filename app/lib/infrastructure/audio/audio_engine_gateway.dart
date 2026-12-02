@@ -19,6 +19,7 @@ abstract class AudioEngineGateway {
     required LiveRouteMode routeMode,
     AudioDevice? inputDevice,
     AudioDevice? outputDevice,
+    bool wholeComputerConsent = false,
   });
   Future<void> stopEngine();
 

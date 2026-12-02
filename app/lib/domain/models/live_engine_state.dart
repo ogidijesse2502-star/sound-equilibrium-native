@@ -11,7 +11,7 @@ enum LiveRouteMode {
   testSignal('Test Signal (Built-in)'),
   micMonitor('Microphone / Line-In'),
   loopbackCaptureOnly('Windows Loopback (Capture / Record Only)'),
-  windowsWholeComputerGated('Whole-Computer Live Processing (Phase 5 Gated)');
+  windowsWholeComputerGated('Experimental Virtual Audio Bridge (Phase 5)');
 
   const LiveRouteMode(this.label);
   final String label;

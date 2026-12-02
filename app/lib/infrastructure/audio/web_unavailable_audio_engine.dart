@@ -42,6 +42,7 @@ class WebUnavailableAudioEngine implements AudioEngineGateway {
     required LiveRouteMode routeMode,
     AudioDevice? inputDevice,
     AudioDevice? outputDevice,
+    bool wholeComputerConsent = false,
   }) async {
     throw UnsupportedError(unavailableReason);
   }

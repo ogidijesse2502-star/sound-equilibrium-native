@@ -54,6 +54,30 @@ class StreamHealthStats {
     this.recoveryAttempts = 0,
     this.driftAppliedPpm = 0.0,
     this.lastHresult = 0,
+    this.captureGetnextCalls = 0,
+    this.capturePacketCount = 0,
+    this.captureFrames = 0,
+    this.captureSilentPackets = 0,
+    this.captureNullDataPackets = 0,
+    this.captureNonzeroSamples = 0,
+    this.capturePeakAbsMicrounits = 0,
+    this.captureLastGetnextHresult = 0,
+    this.captureLastGetbufferHresult = 0,
+    this.captureLastReleasebufferHresult = 0,
+    this.captureGetmixformatHresult = 0,
+    this.captureFormatChannels = 0,
+    this.captureFormatBits = 0,
+    this.captureFormatBlockAlign = 0,
+    this.captureFormatTag = 0,
+    this.captureFormatSubtype = 0,
+    this.dspProcessBlockCalls = 0,
+    this.dspInputNonzeroSamples = 0,
+    this.dspInputPeakAbsMicrounits = 0,
+    this.dspOutputNonzeroSamples = 0,
+    this.dspOutputPeakAbsMicrounits = 0,
+    this.meterSequence = 0,
+    this.meterInputPeakDbfs = -120.0,
+    this.meterOutputPeakDbfs = -120.0,
   });
 
   final NativeStreamState state;
@@ -73,6 +97,36 @@ class StreamHealthStats {
   final int recoveryAttempts;
   final double driftAppliedPpm;
   final int lastHresult;
+  final int captureGetnextCalls;
+  final int capturePacketCount;
+  final int captureFrames;
+  final int captureSilentPackets;
+  final int captureNullDataPackets;
+  final int captureNonzeroSamples;
+  final int capturePeakAbsMicrounits;
+  final int captureLastGetnextHresult;
+  final int captureLastGetbufferHresult;
+  final int captureLastReleasebufferHresult;
+  final int captureGetmixformatHresult;
+  final int captureFormatChannels;
+  final int captureFormatBits;
+  final int captureFormatBlockAlign;
+  final int captureFormatTag;
+  final int captureFormatSubtype;
+  final int dspProcessBlockCalls;
+  final int dspInputNonzeroSamples;
+  final int dspInputPeakAbsMicrounits;
+  final int dspOutputNonzeroSamples;
+  final int dspOutputPeakAbsMicrounits;
+  final int meterSequence;
+  final double meterInputPeakDbfs;
+  final double meterOutputPeakDbfs;
+
+  String get captureSampleFormatLabel => switch (captureFormatSubtype) {
+        1 => 'IEEE float',
+        2 => 'PCM',
+        _ => 'unknown',
+      };
 
   bool get hasQueueIssues => queueOverruns > 0 || droppedCaptureFrames > 0 || queueUnderruns > 0;
 }

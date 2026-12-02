@@ -1,6 +1,6 @@
-/// Room Analyzer domain models (Phase 1).
-/// Strictly separated from SoundProfile (audio-effect settings).
-/// All spectrum values are explicitly relative digital dBFS (uncalibrated).
+// Room Analyzer domain models (Phase 1).
+// Strictly separated from SoundProfile (audio-effect settings).
+// All spectrum values are explicitly relative digital dBFS (uncalibrated).
 
 class SystemProfile {
   const SystemProfile({

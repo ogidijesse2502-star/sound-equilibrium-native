@@ -168,15 +168,30 @@ class LiveBalanceScreen extends StatelessWidget {
                         ),
                         Tooltip(
                           message: caps.wholeComputerLiveProcessing.reason,
-                          child: const ChoiceChip(
-                            label: Text('Whole-Computer Live Processing (Phase 5 — Disabled / Gated)'),
-                            selected: false,
-                            onSelected: null,
+                          child: ChoiceChip(
+                            label: const Text('Experimental Virtual Cable → Physical Output (Phase 5)'),
+                            selected: controller.routeMode == LiveRouteMode.windowsWholeComputerGated,
+                            onSelected: caps.wholeComputerLiveProcessing.supported
+                                ? (_) => controller.setRouteMode(LiveRouteMode.windowsWholeComputerGated)
+                                : null,
                           ),
                         ),
                       ],
                     ),
+                    if (controller.routeMode == LiveRouteMode.windowsWholeComputerGated) ...[
+                      const SizedBox(height: 12),
+                      CheckboxListTile(
+                        value: controller.wholeComputerConsent,
+                        onChanged: controller.isRunning
+                            ? null
+                            : (value) => controller.setWholeComputerConsent(value ?? false),
+                        controlAffinity: ListTileControlAffinity.leading,
+                        title: const Text('I consent to route audio from the selected virtual capture endpoint through Sound Equilibrium to the selected physical output.'),
+                        subtitle: const Text('This does not change Windows default devices. Stop the stream before changing endpoints. For system-wide audio, Windows playback must be manually set to CABLE Input and manually restored afterward.'),
+                      ),
+                    ],
                     if (controller.routeMode == LiveRouteMode.micMonitor ||
+                        controller.routeMode == LiveRouteMode.windowsWholeComputerGated ||
                         controller.routeMode == LiveRouteMode.loopbackCaptureOnly) ...[
                       const SizedBox(height: 12),
                       Wrap(
@@ -184,15 +199,18 @@ class LiveBalanceScreen extends StatelessWidget {
                         runSpacing: 10,
                         crossAxisAlignment: WrapCrossAlignment.center,
                         children: [
-                          if (controller.routeMode == LiveRouteMode.micMonitor)
+                          if (controller.routeMode == LiveRouteMode.micMonitor ||
+                              controller.routeMode == LiveRouteMode.windowsWholeComputerGated)
                             SizedBox(
                               width: 300,
                               child: InputDecorator(
-                                decoration: const InputDecoration(
-                                  labelText: 'Input Microphone / Line-In',
-                                  border: OutlineInputBorder(),
+                                decoration: InputDecoration(
+                                  labelText: controller.routeMode == LiveRouteMode.windowsWholeComputerGated
+                                      ? 'Virtual Capture Endpoint (e.g. CABLE Output)'
+                                      : 'Input Microphone / Line-In',
+                                  border: const OutlineInputBorder(),
                                   isDense: true,
-                                  contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                                  contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
                                 ),
                                 child: DropdownButtonHideUnderline(
                                   child: DropdownButton<AudioDevice?>(
@@ -221,7 +239,9 @@ class LiveBalanceScreen extends StatelessWidget {
                               decoration: InputDecoration(
                                 labelText: controller.routeMode == LiveRouteMode.loopbackCaptureOnly
                                     ? 'Output Endpoint to Capture (Loopback Record Only)'
-                                    : 'Physical Output (Optional Playback — Never Changes OS Default)',
+                                    : controller.routeMode == LiveRouteMode.windowsWholeComputerGated
+                                        ? 'Physical Render Endpoint (not the virtual capture endpoint)'
+                                        : 'Physical Output (Optional Playback — Never Changes OS Default)',
                                 border: const OutlineInputBorder(),
                                 isDense: true,
                                 contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),

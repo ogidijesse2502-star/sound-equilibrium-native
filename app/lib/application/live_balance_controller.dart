@@ -63,6 +63,7 @@ class LiveBalanceController extends ChangeNotifier {
   SoundProfile _selectedProfile;
   SoundProfile _workingProfile;
   bool _bypass = false;
+  bool _wholeComputerConsent = false;
   AbCompareMode _abMode = AbCompareMode.processed;
   MeterSnapshot _meters = const MeterSnapshot();
 
@@ -87,6 +88,7 @@ class LiveBalanceController extends ChangeNotifier {
   SoundProfile get workingProfile => _workingProfile;
   bool get hasUnsavedChanges => !_workingProfile.dspEquals(_selectedProfile);
   bool get bypass => _bypass;
+  bool get wholeComputerConsent => _wholeComputerConsent;
   AbCompareMode get abMode => _abMode;
   MeterSnapshot get meters => _meters;
   bool get isRunning => _status == AudioRouteStatus.running || _status == AudioRouteStatus.bypassed;
@@ -96,7 +98,7 @@ class LiveBalanceController extends ChangeNotifier {
       LiveRouteMode.testSignal => capabilities.nativeTestSignalDsp.supported,
       LiveRouteMode.micMonitor => capabilities.liveMicBalancing.supported,
       LiveRouteMode.loopbackCaptureOnly => capabilities.loopbackCaptureOnly.supported,
-      LiveRouteMode.windowsWholeComputerGated => false,
+      LiveRouteMode.windowsWholeComputerGated => capabilities.wholeComputerLiveProcessing.supported && _wholeComputerConsent,
     };
   }
 
@@ -150,11 +152,17 @@ class LiveBalanceController extends ChangeNotifier {
     if (isRunning && mode != _routeMode) {
       unawaited(stopLiveEngine());
     }
+    if (mode != _routeMode) _wholeComputerConsent = false;
     _routeMode = mode;
     if (mode == LiveRouteMode.loopbackCaptureOnly && _selectedOutput == null) {
       _selectedOutput = outputDevices.where((d) => d.isDefault).firstOrNull ?? outputDevices.firstOrNull;
     }
     _statusMessage = null;
+    notifyListeners();
+  }
+
+  void setWholeComputerConsent(bool value) {
+    _wholeComputerConsent = value;
     notifyListeners();
   }
 
@@ -169,9 +177,9 @@ class LiveBalanceController extends ChangeNotifier {
   }
 
   Future<void> startLiveEngine() async {
-    if (_routeMode == LiveRouteMode.windowsWholeComputerGated) {
+    if (_routeMode == LiveRouteMode.windowsWholeComputerGated && !_wholeComputerConsent) {
       _status = AudioRouteStatus.error;
-      _statusMessage = capabilities.wholeComputerLiveProcessing.reason;
+      _statusMessage = 'Confirm the virtual-audio routing consent before starting.';
       notifyListeners();
       return;
     }
@@ -188,11 +196,13 @@ class LiveBalanceController extends ChangeNotifier {
         routeMode: _routeMode,
         inputDevice: _selectedInput,
         outputDevice: _selectedOutput,
+        wholeComputerConsent: _wholeComputerConsent,
       );
       _status = _bypass ? AudioRouteStatus.bypassed : AudioRouteStatus.running;
       _statusMessage = null;
       notifyListeners();
     } catch (e) {
+      _wholeComputerConsent = false;
       _status = AudioRouteStatus.error;
       _statusMessage = '$e';
       notifyListeners();
@@ -201,6 +211,7 @@ class LiveBalanceController extends ChangeNotifier {
 
   Future<void> stopLiveEngine() async {
     await engine.stopEngine();
+    _wholeComputerConsent = false; // consent is deliberately per activation
     _status = AudioRouteStatus.idle;
     notifyListeners();
   }

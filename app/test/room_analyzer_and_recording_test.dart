@@ -101,15 +101,16 @@ void main() {
     });
   });
 
-  group('Honest Capability & Phase 5 / Web Gating Invariants', () {
-    test('Phase 5 whole-computer processing remains strictly disabled on all platforms', () {
-      for (final name in ['Windows', 'Linux', 'Android', 'Web']) {
+  group('Honest Capability & Phase 5 Consent Invariants', () {
+    test('Phase 5 virtual routing is Windows-only and requires the native WASAPI adapter', () {
+      for (final name in ['Linux', 'Android', 'Web']) {
         final caps = PlatformCapabilities.forPlatformName(name);
         expect(caps.wholeComputerLiveProcessing.supported, isFalse);
       }
+      expect(PlatformCapabilities.forPlatformName('Windows').wholeComputerLiveProcessing.supported, isFalse);
     });
 
-    test('Windows device routes stay disabled when native WASAPI symbols are absent, and Phase 5 is ALWAYS gated', () {
+    test('Windows virtual routing is exposed only with the native WASAPI adapter', () {
       final winNoDll = PlatformCapabilities.forPlatformName(
         'Windows',
         hasNativeWindowsWasapiStreams: false,
@@ -127,7 +128,7 @@ void main() {
       expect(winWithDll.liveMicBalancing.supported, isTrue);
       expect(winWithDll.liveOutputRendering.supported, isTrue);
       expect(winWithDll.loopbackCaptureOnly.supported, isTrue);
-      expect(winWithDll.wholeComputerLiveProcessing.supported, isFalse);
+      expect(winWithDll.wholeComputerLiveProcessing.supported, isTrue);
     });
 
     test('Flutter Web marks all audio features unavailable (dart:ffi unsupported on Web)', () {

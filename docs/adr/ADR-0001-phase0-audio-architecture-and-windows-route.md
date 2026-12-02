@@ -306,3 +306,10 @@ Windows WASAPI shared-mode periodicities are hardware- and driver-dependent (`so
 - VB-Audio — [Official Licensing & Distribution Terms](https://vb-audio.com/Services/licensing.htm)
 - `miniaudio` — [`miniaudio.h` (MIT-0 / Public Domain)](https://raw.githubusercontent.com/mackron/miniaudio/master/miniaudio.h)
 - Google `Oboe` — [`Oboe.h` (Apache-2.0)](https://google.github.io/oboe/_oboe_8h_source.html)
+
+
+## Revision 3 — Consent-Gated Phase 5 Prototype Source (2026-12-02)
+
+The original production gate remains in force: **Phase 5 is not production-qualified and must not be represented as verified** until the Windows 10/11 virtual-endpoint lifecycle checklist passes on real hardware. A consent-gated prototype implementation is now present on the `phase5-7` working branch so it can be compiled and validated. This does not waive the hardware gate or authorize a system-wide default-device switch.
+
+Prototype safeguards: each activation requires a fresh application consent flag, explicit capture and render endpoint IDs, active endpoint checks, correct capture/render flow checks, and rejection of a shared endpoint. The app does not modify Windows default devices. The first PLM test must use a test tone directed to CABLE Input while OS defaults remain unchanged. A desktop-wide test requires separate user approval for a manual, reversible Windows default-playback switch and restoration. Until all physical acceptance tests and independent review pass, release builds must label this path experimental and Antseed must treat it as unverified.

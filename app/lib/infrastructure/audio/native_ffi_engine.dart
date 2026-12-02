@@ -200,6 +200,8 @@ final class _SeWinStreamConfig extends Struct {
   external int enablePlayback;
   @Uint32()
   external int maxRecoveryAttempts;
+  @Uint32()
+  external int wholeComputerConsent;
 }
 
 final class _SeWinStreamStats extends Struct {
@@ -239,6 +241,30 @@ final class _SeWinStreamStats extends Struct {
   external double driftAppliedPpm;
   @Int32()
   external int lastHresult;
+  @Uint32() external int captureGetnextCalls;
+  @Uint32() external int capturePacketCount;
+  @Uint32() external int captureFrames;
+  @Uint32() external int captureSilentPackets;
+  @Uint32() external int captureNullDataPackets;
+  @Uint32() external int captureNonzeroSamples;
+  @Uint32() external int capturePeakAbsMicrounits;
+  @Int32() external int captureLastGetnextHresult;
+  @Int32() external int captureLastGetbufferHresult;
+  @Int32() external int captureLastReleasebufferHresult;
+  @Int32() external int captureGetmixformatHresult;
+  @Uint32() external int captureFormatChannels;
+  @Uint32() external int captureFormatBits;
+  @Uint32() external int captureFormatBlockAlign;
+  @Uint32() external int captureFormatTag;
+  @Uint32() external int captureFormatSubtype;
+  @Uint32() external int dspProcessBlockCalls;
+  @Uint32() external int dspInputNonzeroSamples;
+  @Uint32() external int dspInputPeakAbsMicrounits;
+  @Uint32() external int dspOutputNonzeroSamples;
+  @Uint32() external int dspOutputPeakAbsMicrounits;
+  @Uint64() external int meterSequence;
+  @Float() external double meterInputPeakDbfs;
+  @Float() external double meterOutputPeakDbfs;
 }
 
 typedef _MeterCbNative = Void Function(Pointer<_SeMeterFrame>, Pointer<Void>);
@@ -503,6 +529,30 @@ class NativeFfiAudioEngine implements AudioEngineGateway {
         recoveryAttempts: s.recoveryAttempts,
         driftAppliedPpm: s.driftAppliedPpm,
         lastHresult: s.lastHresult,
+        captureGetnextCalls: s.captureGetnextCalls,
+        capturePacketCount: s.capturePacketCount,
+        captureFrames: s.captureFrames,
+        captureSilentPackets: s.captureSilentPackets,
+        captureNullDataPackets: s.captureNullDataPackets,
+        captureNonzeroSamples: s.captureNonzeroSamples,
+        capturePeakAbsMicrounits: s.capturePeakAbsMicrounits,
+        captureLastGetnextHresult: s.captureLastGetnextHresult,
+        captureLastGetbufferHresult: s.captureLastGetbufferHresult,
+        captureLastReleasebufferHresult: s.captureLastReleasebufferHresult,
+        captureGetmixformatHresult: s.captureGetmixformatHresult,
+        captureFormatChannels: s.captureFormatChannels,
+        captureFormatBits: s.captureFormatBits,
+        captureFormatBlockAlign: s.captureFormatBlockAlign,
+        captureFormatTag: s.captureFormatTag,
+        captureFormatSubtype: s.captureFormatSubtype,
+        dspProcessBlockCalls: s.dspProcessBlockCalls,
+        dspInputNonzeroSamples: s.dspInputNonzeroSamples,
+        dspInputPeakAbsMicrounits: s.dspInputPeakAbsMicrounits,
+        dspOutputNonzeroSamples: s.dspOutputNonzeroSamples,
+        dspOutputPeakAbsMicrounits: s.dspOutputPeakAbsMicrounits,
+        meterSequence: s.meterSequence,
+        meterInputPeakDbfs: s.meterInputPeakDbfs,
+        meterOutputPeakDbfs: s.meterOutputPeakDbfs,
       );
     } finally {
       calloc.free(statsPtr);
@@ -514,11 +564,10 @@ class NativeFfiAudioEngine implements AudioEngineGateway {
     required LiveRouteMode routeMode,
     AudioDevice? inputDevice,
     AudioDevice? outputDevice,
+    bool wholeComputerConsent = false,
   }) async {
-    if (routeMode == LiveRouteMode.windowsWholeComputerGated) {
-      throw StateError(
-        'Phase 5 whole-computer live processing is strictly gated/disabled pending Windows 10/11 hardware verification.',
-      );
+    if (routeMode == LiveRouteMode.windowsWholeComputerGated && !wholeComputerConsent) {
+      throw StateError('Whole-computer routing requires explicit per-session consent.');
     }
     if (!isNativeLoaded) {
       throw StateError(_loadError ?? 'Native engine not loaded.');
@@ -600,6 +649,37 @@ class NativeFfiAudioEngine implements AudioEngineGateway {
       } finally {
         calloc.free(pLoopSrc);
         calloc.free(pEmptyOut);
+        calloc.free(cfgPtr);
+      }
+      return;
+    }
+
+    if (routeMode == LiveRouteMode.windowsWholeComputerGated) {
+      if (inputDevice == null || inputDevice.kind != AudioDeviceKind.inputMicOrLine ||
+          outputDevice == null || outputDevice.kind != AudioDeviceKind.outputPhysical ||
+          inputDevice.id == outputDevice.id) {
+        throw StateError('Select distinct active virtual capture and physical render endpoints.');
+      }
+      final cfgPtr = calloc<_SeWinStreamConfig>();
+      final pCapture = inputDevice.id.toNativeUtf8();
+      final pRender = outputDevice.id.toNativeUtf8();
+      try {
+        cfgPtr.ref
+          ..routeMode = 3 // SE_ROUTE_WINDOWS_VIRTUAL_BRIDGE_GATED
+          ..inputDeviceId = pCapture
+          ..outputDeviceId = pRender
+          ..engineSampleRateHz = _sampleRateHz
+          ..enablePlayback = 1
+          ..maxRecoveryAttempts = 3
+          ..wholeComputerConsent = 1;
+        final startWin = _lib!.lookupFunction<
+            Int32 Function(Pointer<Void>, Pointer<_SeWinStreamConfig>),
+            int Function(Pointer<Void>, Pointer<_SeWinStreamConfig>)>('se_win_stream_start');
+        final rc = startWin(_engineHandle!, cfgPtr);
+        if (rc != 0) throw StateError('Failed to start consented virtual audio bridge (code $rc).');
+      } finally {
+        calloc.free(pCapture);
+        calloc.free(pRender);
         calloc.free(cfgPtr);
       }
       return;
