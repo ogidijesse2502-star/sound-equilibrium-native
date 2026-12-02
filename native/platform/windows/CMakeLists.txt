@@ -49,6 +49,7 @@ if(SE_BUILD_NATIVE_TESTS)
   target_include_directories(se_native_tests PRIVATE
     ../../engine/include
     ../../engine/src
+    ${CMAKE_CURRENT_SOURCE_DIR}
   )
 
   target_compile_definitions(se_native_tests PRIVATE

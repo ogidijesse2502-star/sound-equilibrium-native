@@ -1,5 +1,8 @@
 #include "se_audio_engine.h"
 #include "se_stream_bridge.hpp"
+#ifdef _WIN32
+#include "se_wasapi_adapter.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -1399,6 +1402,22 @@ void test_rt_path_zero_allocations() {
 #endif
 }
 
+#ifdef _WIN32
+void test_phase5_requires_explicit_consent_and_endpoint_ids() {
+  SeWinStreamConfig cfg{};
+  cfg.route_mode = SE_ROUTE_WINDOWS_VIRTUAL_BRIDGE_GATED;
+  auto* opaque_engine = reinterpret_cast<SeAudioEngine*>(static_cast<uintptr_t>(1u));
+
+  // Both failures must occur before the adapter dereferences or starts the engine.
+  cfg.whole_computer_consent = 0u;
+  assert(se_win_stream_start(opaque_engine, &cfg) == SE_ERR_INVALID_STATE);
+
+  cfg.whole_computer_consent = 1u;
+  assert(se_win_stream_start(opaque_engine, &cfg) == SE_ERR_INVALID_STATE);
+  std::cout << "[PASS] phase5_native_start_requires_consent_and_explicit_endpoint_ids\n";
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -1418,6 +1437,9 @@ int main() {
   test_phase4_recording_and_concurrency();
   test_wav_finalization_device_loss_overflow_and_disk_failure();
   test_rt_path_zero_allocations();
-  std::cout << "ALL PHASES 1-4 NATIVE ENGINE TESTS PASSED\n";
+#ifdef _WIN32
+  test_phase5_requires_explicit_consent_and_endpoint_ids();
+#endif
+  std::cout << "ALL NATIVE ENGINE TESTS PASSED (Phase 5 API guard tested on Windows)\n";
   return 0;
 }
