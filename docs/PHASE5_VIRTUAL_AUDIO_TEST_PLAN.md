@@ -8,10 +8,10 @@ The WASAPI loopback-capture-only path is not suitable for this purpose. The Phas
 
 ## Safety model
 
-- The application must require explicit consent each time whole-computer routing is enabled.
+- The application requires explicit consent each time whole-computer routing is started; consent resets on stop.
 - The user must see and confirm the virtual capture endpoint and physical output endpoint.
 - The application must not silently change Windows default audio devices.
-- Initial PLM validation uses a manual, reversible Windows Sound settings change to route playback to CABLE Input; record the original default first and restore it after testing.
+- Initial PLM validation should first send a controlled test tone directly to CABLE Input while Windows defaults remain unchanged. A desktop-wide test requires separate explicit approval to manually switch the Windows default playback to CABLE Input, record the original default first, and manually restore it after testing.
 - No microphone endpoint is modified.
 - Bypass is an atomic DSP dry-path selection; it must not create a parallel render loop.
 - On stop, error, device loss or crash, close WASAPI clients and leave Windows endpoint policy unchanged.

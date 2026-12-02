@@ -309,7 +309,7 @@ $prereqSummary = [ordered]@{
   dart_path             = if ($dartCmd) { $dartCmd.Source } else { $null }
   stage_dll_requested   = [bool]$StageDllForRunner
   existing_dll_action   = $ExistingDllAction
-  phase5_virtual_route  = 'DISABLED / GATED (must remain 0)'
+  phase5_virtual_route  = 'CONSENT-GATED SOURCE IMPLEMENTED; HARDWARE VALIDATION PENDING'
   modifies_os_defaults  = $false
 }
 
@@ -569,7 +569,8 @@ $summaryPayload = [ordered]@{
   manual_hardware_checks   = @(
     [ordered]@{ id = 'HW-A'; name = '30-minute two-device clock-drift soak'; status = 'PENDING (manual physical-device check; separate from CI/automated results)' },
     [ordered]@{ id = 'HW-B'; name = 'Microphone unplug/reconnect during active WAV recording'; status = 'PENDING (manual physical-device check; separate from CI/automated results)' },
-    [ordered]@{ id = 'HW-C'; name = 'Selected-output WASAPI loopback capture-only (zero echo/replay)'; status = 'PENDING (manual physical-device check; separate from CI/automated results)' }
+    [ordered]@{ id = 'HW-C'; name = 'Selected-output WASAPI loopback capture-only (zero echo/replay)'; status = 'PENDING (manual physical-device check; separate from CI/automated results)' },
+    [ordered]@{ id = 'HW-D'; name = 'Phase 5 virtual endpoint live routing, bypass, device loss, recovery, switching and restoration'; status = 'PENDING (manual physical-device check; explicit consent required; separate from CI/automated results)' }
   )
 }
 $summaryPayload | ConvertTo-Json -Depth 6 | Out-File -FilePath $summaryJsonPath -Encoding utf8
@@ -582,7 +583,7 @@ $mdLines.Add("- **Validated Repo Root:** $ValidatedRepoRoot")
 $mdLines.Add("- **Host OS:** $osInfo")
 $mdLines.Add("- **Overall Automated Status:** **$overallAutomatedStatus** (script exit code: ``$finalExitCode``)")
 $mdLines.Add('- **Windows Default Audio Devices:** Read-only audit only (never modified by script or WASAPI adapter)')
-$mdLines.Add('- **Phase 5 Whole-Computer Processing:** DISABLED / GATED')
+$mdLines.Add('- **Phase 5 Whole-Computer Processing:** Consent-gated source implemented; physical-device validation pending (not a production qualification).')
 $mdLines.Add('')
 $mdLines.Add('## Part 1 — Automated Build & Test Results (Separate from Physical-Device Checks)')
 $mdLines.Add('')
@@ -607,7 +608,7 @@ $mdLines.Add('')
 $mdLines.Add('### Manual Check HW-A — 30-Minute Two-Device Clock-Drift Soak (Status: PENDING)')
 $mdLines.Add('1. Connect **two physically separate audio devices** (e.g., USB microphone as input + motherboard/HDMI/headset speakers as physical output; do not use virtual cables).')
 $mdLines.Add('2. Launch Sound Equilibrium -> **Live Balance** -> select **Windows Mic / Line-In -> Live DSP** and select both physical devices.')
-$mdLines.Add('3. Record enumerated device names, declared sample rates, and `IAudioClient3` periods. Confirm **Phase 5 Whole-Computer Live Processing** remains disabled.')
+$mdLines.Add('3. Record enumerated device names, declared sample rates, and `IAudioClient3` periods. Confirm the Phase 5 virtual route is available only after explicit per-session consent; do not perform a system-wide default-device switch during this check.')
 $mdLines.Add('4. Start the live stream. Verify input/output meters, instant unity **Bypass**, **Loudness-Matched A/B**, and processed playback.')
 $mdLines.Add('5. Run continuously for **30 minutes**. At `t = 1 min`, `15 min`, and `30 min`, record the observed `MeterPanel` telemetry:')
 $mdLines.Add('   - `Ring: <fill>/<capacity>` — compare against the stream''s runtime-configured target (`clamp(max(cap_period + ren_period + 512, 32 ms @ engine_rate), 512, 6144)` inside the `16,384`-frame ring in `se_wasapi_adapter.cpp`); confirm occupancy remains bounded without monotonic drift toward empty or full.')

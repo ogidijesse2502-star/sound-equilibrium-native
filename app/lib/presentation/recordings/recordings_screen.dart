@@ -53,7 +53,7 @@ class RecordingsScreen extends StatelessWidget {
       LiveRouteMode.loopbackCaptureOnly =>
         liveController.selectedOutput?.name ?? 'Selected Output (Loopback)',
       LiveRouteMode.micMonitor => liveController.selectedInput?.name ?? 'Selected Microphone',
-      LiveRouteMode.windowsWholeComputerGated => 'Gated',
+      LiveRouteMode.windowsWholeComputerGated => 'Experimental (recording unavailable)',
     };
     final outName = mode == LiveRouteMode.loopbackCaptureOnly
         ? 'None (Loopback Capture / Record Only)'
@@ -154,7 +154,7 @@ class RecordingsScreen extends StatelessWidget {
             ),
             const SizedBox(height: 4),
             const Text(
-              'Recordings stay 100% local. Supports Live Microphone / Line-In, Windows Output Loopback (capture & record only — zero live replay/echo), and Built-in Test Signal. Whole-computer live processing (Phase 5) remains disabled, and Windows default devices are never modified.',
+              'Recordings stay 100% local. Supports Live Microphone / Line-In, Windows Output Loopback (capture & record only — zero live replay/echo), and Built-in Test Signal. Whole-computer virtual routing (Phase 5) requires explicit per-session consent; Windows default devices are never changed by the app.',
               style: TextStyle(fontSize: 13, color: AppTheme.textSecondary),
             ),
             const SizedBox(height: 14),

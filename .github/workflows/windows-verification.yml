@@ -21,7 +21,7 @@ env:
 
 jobs:
   windows-verify:
-    name: Windows 2022 Native + Flutter Verification (Phase 5 Disabled)
+    name: Windows 2022 Native + Flutter Verification (Phase 5 Consent-Gated)
     runs-on: windows-2022
     timeout-minutes: 45
 
@@ -78,8 +78,8 @@ jobs:
         shell: pwsh
         run: |
           # Keep DLL staging disabled (do NOT pass -StageDllForRunner).
-          # Verifier enforces read-only audio device inventory, Phase 5 disabled/gated,
-          # and exit codes: 0 = all automated checks passed, 1 = executed failure, 2 = blocked.
+          # Verifier enforces read-only audio device inventory, consent-gated Phase 5
+          # source status, and exit codes: 0 = all automated checks passed, 1 = executed failure, 2 = blocked.
           $scriptPath = Join-Path $env:GITHUB_WORKSPACE 'scripts\verify_windows_phases_1_to_4.ps1'
           powershell -NoProfile -ExecutionPolicy Bypass `
             -File $scriptPath `

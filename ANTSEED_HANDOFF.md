@@ -6,18 +6,18 @@
 
 ## Handover status
 
-This document is an engineering handover draft, not a declaration that Phase 5 is complete. Antseed must not treat any item marked pending or blocked as implemented or validated.
+This document is an engineering handover draft, not a declaration that Phase 5 is complete. The virtual route is implemented in source but is not yet Windows-build or hardware validated. Antseed must not treat pending items as accepted.
 
 | Area | Status | Evidence / next action |
 |---|---|---|
 | Original Rev 10 source and Git history | Preserved | Keep original ZIP and bundle; do not rewrite `main`. |
-| Phase 1–4 native and Flutter baseline | Pending green Windows CI | Latest pushed commit at draft time: `0295371bbc553b63afa56f02c95b3298424df8ed`; run `46876445619` is in progress. |
+| Phase 1–4 native and Flutter baseline | Passed Windows CI | Run `46876445619` completed successfully for `0295371`; Windows native verifier and Flutter checks passed. |
 | Linux native test suite | Passed locally | `make -C native/engine test`; all native and Python FFI tests passed. |
-| Windows native tests | Pending | Previous run exposed a scheduler-sensitive recording-frame threshold; latest fix waits up to 3 seconds for the unchanged `> 10,000` frame requirement. Verify on Windows CI. |
+| Windows native tests | Passed | Run `46876445619` completed successfully after the bounded 3-second polling fix; the `> 10,000` frame assertion remains unchanged. |
 | VB-CABLE driver on PLM | Installed / enumerated | CABLE Input, CABLE Output and CABLE In 16ch report `OK`; no default device change was made. |
-| Phase 5 virtual-endpoint WASAPI bridge | Not implemented / still gated | Do not enable until baseline CI is green and Windows-specific code has independent review. |
+| Phase 5 virtual-endpoint WASAPI bridge | Implemented in working tree; unverified | Separate consent-gated capture/render route now uses explicit active capture and render endpoint IDs and the existing DSP/ring/resampler/recovery pipeline. Await Windows CI and PLM physical tests before production use. |
 | Physical routing, bypass, device loss, recovery, device switching and restart tests | Not run | Requires a Windows build and an explicitly consented, reversible audio-routing session on PLM. |
-| Oracle independent review | Pending | Review implementation and test artifacts after Phase 5 changes exist. |
+| Oracle independent review | Pending | Independent review must examine the new route and Windows CI artifacts before acceptance. |
 
 ## Phase 5 target architecture
 
@@ -36,7 +36,7 @@ WASAPI loopback capture is not this route: it is capture/recording only and must
 - Whole-computer routing must require a fresh, explicit user opt-in in the application before the route can start.
 - Show the exact virtual capture endpoint and physical output endpoint before activation.
 - Never silently change the Windows default playback or recording device.
-- The first PLM validation should use a documented manual Windows Sound settings switch to CABLE Input, after recording the original default endpoint. If the user declines, test only the non-invasive endpoint capture/render path.
+- The first PLM validation should use a controlled test tone directed specifically to CABLE Input while Windows defaults remain unchanged. A desktop-wide test requires separate explicit user approval to manually switch the Windows default playback device to CABLE Input and manually restore the recorded original afterward.
 - Provide a clear stop/bypass control and a recovery path that stops the bridge and tells the user how to restore the previously selected Windows default output. Do not claim automatic restoration unless a supported, tested device-policy implementation is added.
 - Bypass must be bit-exact dry pass-through at the engine DSP boundary, not silence and not a second unprocessed render path.
 - Never allow simultaneous feedback loops (physical output looped back into the virtual input).
@@ -46,12 +46,12 @@ WASAPI loopback capture is not this route: it is capture/recording only and must
 ## Required implementation sequence
 
 1. Get the Phase 1–4 Windows 2022 CI baseline green without relaxing tests.
-2. Add a distinct virtual-bridge route mode and a required consent flag to the native ABI; preserve existing mic-monitor and loopback semantics.
-3. Require explicit capture and render endpoint IDs. Validate both endpoints are active before starting.
-4. Reuse the existing WASAPI capture -> DSP -> lock-free ring -> WASAPI render pipeline, with the virtual cable capture endpoint and selected physical output.
-5. Add atomic runtime bypass control and ensure dry pass-through preserves channel/frame alignment.
-6. Add application consent/onboarding, endpoint selection, clear routing-state messaging, and recovery/restore instructions.
-7. Add automated tests for missing consent, wrong route mode, missing endpoints, start/stop idempotence, bypass state, and failure cleanup.
+2. Implemented in source: distinct virtual-bridge route mode and required per-session consent field; existing mic-monitor and loopback modes retain their prior behavior.
+3. Implemented in source: explicit capture/render IDs, active-state and endpoint-flow checks, and same-endpoint rejection.
+4. Implemented in source: virtual capture -> DSP -> lock-free ring -> WASAPI render uses existing bounded drift and recovery machinery.
+5. Existing atomic DSP configuration supplies runtime processed/dry bypass; confirm it during Windows live-stream tests.
+6. Implemented in app source: explicit consent checkbox, virtual capture/render endpoint selection and manual default-device restoration instructions.
+7. Pending: add/run automated Windows tests for missing consent, inactive/wrong-flow endpoints, start/stop idempotence, bypass and failure cleanup.
 8. Build the Windows app and native DLL, stage them without overwriting unrelated PLM files, then run controlled physical tests.
 9. Record measured latency, underruns/overruns, recovery attempts, endpoint IDs, Windows version, and test outcomes.
 10. Oracle performs an independent code and evidence review before Antseed accepts implementation ownership.
@@ -84,4 +84,4 @@ WASAPI loopback capture is not this route: it is capture/recording only and must
 
 ## Current immediate checkpoint
 
-Inspect the result of GitHub Actions run `46876445619` for commit `0295371`. If it fails, retrieve its `windows-phases-1-to-4-verification-logs` artifact, identify the exact failure, fix it without weakening tests, and rerun. Phase 5 remains gated until this baseline is green.
+Run Windows CI on the new Phase 5 implementation. If it fails, retrieve the Windows verifier artifact, fix the exact failure without weakening tests, and rerun. Do not perform system-wide PLM routing until the user separately approves the temporary Windows default playback switch.

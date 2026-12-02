@@ -10,7 +10,7 @@
 //     for CAPTURE AND RECORDING ONLY (structurally zero IAudioRenderClient / playback path).
 //  4. Device-loss detection (IMMNotificationClient + AUDCLNT_E_DEVICE_INVALIDATED) with bounded
 //     non-RT recovery (max 3 attempts) and clean WAV recording finalization on disconnect.
-//  5. Phase 5 (Whole-Computer Virtual Endpoint Route) STRICTLY GATED / DISABLED.
+//  5. Phase 5 consent-gated virtual endpoint capture -> DSP -> physical WASAPI render bridge.
 
 #ifdef _WIN32
 
@@ -32,6 +32,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <cwchar>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -50,8 +51,10 @@ std::wstring utf8_to_wide(const char* src) {
   if (!src || src[0] == '\0') return std::wstring();
   int len = MultiByteToWideChar(CP_UTF8, 0, src, -1, nullptr, 0);
   if (len <= 1) return std::wstring();
-  std::wstring out(static_cast<size_t>(len - 1), L'\0');
-  MultiByteToWideChar(CP_UTF8, 0, src, -1, &out[0], len);
+  std::wstring out(static_cast<size_t>(len), L'\0');
+  const int written = MultiByteToWideChar(CP_UTF8, 0, src, -1, &out[0], len);
+  if (written <= 1) return std::wstring();
+  out.resize(static_cast<size_t>(written - 1));
   return out;
 }
 
@@ -234,6 +237,7 @@ struct WasapiSession {
   uint32_t route_mode = SE_ROUTE_MIC_MONITOR;
   uint32_t engine_sample_rate_hz = 48000u;
   bool enable_playback = false;
+  bool whole_computer_consent = false;
   uint32_t max_recovery_attempts = 3u;
   std::wstring input_id;
   std::wstring output_id;
@@ -284,7 +288,13 @@ HRESULT run_single_wasapi_epoch(WasapiSession* s) {
   }
 
   const bool is_loopback = (s->route_mode == SE_ROUTE_LOOPBACK_CAPTURE_ONLY);
+  const bool is_virtual_bridge = (s->route_mode == SE_ROUTE_WINDOWS_VIRTUAL_BRIDGE_GATED);
   const bool do_render = (!is_loopback) && s->enable_playback && (!s->output_id.empty());
+  if (is_virtual_bridge && (!s->whole_computer_consent || s->input_id.empty() ||
+                            s->output_id.empty() || s->input_id == s->output_id)) {
+    if (need_uninit) CoUninitialize();
+    return E_INVALIDARG;
+  }
 
   ComPtr<IMMDevice> cap_dev;
   if (!s->input_id.empty()) {
@@ -297,6 +307,17 @@ HRESULT run_single_wasapi_epoch(WasapiSession* s) {
     if (need_uninit) CoUninitialize();
     return FAILED(hr) ? hr : E_FAIL;
   }
+  if (is_virtual_bridge) {
+    DWORD cap_state = 0;
+    ComPtr<IMMEndpoint> cap_endpoint;
+    EDataFlow cap_flow = eAll;
+    if (FAILED(cap_dev->GetState(&cap_state)) || cap_state != DEVICE_STATE_ACTIVE ||
+        FAILED(cap_dev.As(&cap_endpoint)) || FAILED(cap_endpoint->GetDataFlow(&cap_flow)) ||
+        cap_flow != eCapture) {
+      if (need_uninit) CoUninitialize();
+      return AUDCLNT_E_DEVICE_INVALIDATED;
+    }
+  }
 
   ComPtr<IMMDevice> ren_dev;
   if (do_render) {
@@ -304,6 +325,29 @@ HRESULT run_single_wasapi_epoch(WasapiSession* s) {
     if (FAILED(hr) || !ren_dev) {
       if (need_uninit) CoUninitialize();
       return FAILED(hr) ? hr : E_FAIL;
+    }
+    if (is_virtual_bridge) {
+      DWORD ren_state = 0;
+      ComPtr<IMMEndpoint> ren_endpoint;
+      EDataFlow ren_flow = eAll;
+      if (FAILED(ren_dev->GetState(&ren_state)) || ren_state != DEVICE_STATE_ACTIVE ||
+          FAILED(ren_dev.As(&ren_endpoint)) || FAILED(ren_endpoint->GetDataFlow(&ren_flow)) ||
+          ren_flow != eRender) {
+        if (need_uninit) CoUninitialize();
+        return AUDCLNT_E_DEVICE_INVALIDATED;
+      }
+      LPWSTR capture_id = nullptr;
+      LPWSTR render_id = nullptr;
+      const HRESULT cap_id_hr = cap_dev->GetId(&capture_id);
+      const HRESULT ren_id_hr = ren_dev->GetId(&render_id);
+      const bool same_endpoint = SUCCEEDED(cap_id_hr) && SUCCEEDED(ren_id_hr) &&
+                                 capture_id && render_id && wcscmp(capture_id, render_id) == 0;
+      if (capture_id) CoTaskMemFree(capture_id);
+      if (render_id) CoTaskMemFree(render_id);
+      if (same_endpoint) {
+        if (need_uninit) CoUninitialize();
+        return E_INVALIDARG;
+      }
     }
   }
 
@@ -854,12 +898,14 @@ SE_API int32_t se_win_enumerate_devices(uint32_t capture_flow,
 SE_API int32_t se_win_stream_start(SeAudioEngine* engine, const SeWinStreamConfig* cfg) {
   if (!engine || !cfg) return SE_ERR_INVALID_ARG;
 
-  /* Strictly reject Phase 5 whole-computer virtual endpoint routing */
-  if (cfg->route_mode == SE_ROUTE_WINDOWS_VIRTUAL_BRIDGE_GATED) {
+  const bool virtual_bridge = (cfg->route_mode == SE_ROUTE_WINDOWS_VIRTUAL_BRIDGE_GATED);
+  if (virtual_bridge && (cfg->whole_computer_consent != 1u ||
+                         !cfg->input_device_id || cfg->input_device_id[0] == '\0' ||
+                         !cfg->output_device_id || cfg->output_device_id[0] == '\0')) {
     return SE_ERR_INVALID_STATE;
   }
   if (cfg->route_mode != SE_ROUTE_MIC_MONITOR &&
-      cfg->route_mode != SE_ROUTE_LOOPBACK_CAPTURE_ONLY) {
+      cfg->route_mode != SE_ROUTE_LOOPBACK_CAPTURE_ONLY && !virtual_bridge) {
     return SE_ERR_INVALID_ARG;
   }
 
@@ -873,12 +919,18 @@ SE_API int32_t se_win_stream_start(SeAudioEngine* engine, const SeWinStreamConfi
           ? cfg->engine_sample_rate_hz
           : 48000u;
   /* Enforce structurally zero render/replay path on loopback capture */
-  g_session.enable_playback =
-      (cfg->route_mode == SE_ROUTE_MIC_MONITOR) && (cfg->enable_playback != 0u);
+  g_session.enable_playback = virtual_bridge ||
+      ((cfg->route_mode == SE_ROUTE_MIC_MONITOR) && (cfg->enable_playback != 0u));
+  g_session.whole_computer_consent = virtual_bridge && (cfg->whole_computer_consent == 1u);
   g_session.max_recovery_attempts = std::min<uint32_t>(3u, cfg->max_recovery_attempts);
   g_session.input_id = utf8_to_wide(cfg->input_device_id);
   g_session.output_id = g_session.enable_playback ? utf8_to_wide(cfg->output_device_id)
                                                   : std::wstring();
+  if (virtual_bridge && (g_session.input_id.empty() || g_session.output_id.empty() ||
+                         g_session.input_id == g_session.output_id)) {
+    g_session.whole_computer_consent = false;
+    return SE_ERR_INVALID_ARG;
+  }
   g_session.stop_requested.store(0u, std::memory_order_release);
   g_session.state.store(SE_WIN_STATE_STARTING, std::memory_order_release);
   g_session.last_hr.store(S_OK, std::memory_order_release);
@@ -918,7 +970,7 @@ SE_API int32_t se_win_stream_get_stats(SeWinStreamStats* out_stats) {
 }
 
 SE_API int32_t se_win_is_phase5_virtual_route_enabled(void) {
-  return 0; /* STRICTLY GATED per ADR-0001 */
+  return 1; /* Explicit per-session consent remains mandatory. */
 }
 
 }  // extern "C"

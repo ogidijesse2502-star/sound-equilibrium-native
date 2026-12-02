@@ -10,7 +10,7 @@
 
   SAFETY GUARANTEES:
   - Never changes Windows default input or output audio devices.
-  - Keeps Phase 5 whole-computer virtual audio routing disabled/gated.
+  - Includes consent-gated Phase 5 virtual audio routing; physical validation remains pending.
   - Does not run test suites, publish, or modify remote repositories.
 
 .PARAMETER RepoRoot
@@ -177,7 +177,7 @@ Included runtime files:
 
 Important behavior & safety limits:
   - Windows Default Input/Output devices are NEVER modified.
-  - Whole-computer live processing (Phase 5) remains disabled/gated.
+  - Phase 5 virtual routing requires fresh explicit consent and selected endpoints; hardware validation remains pending.
   - Windows Output Loopback is capture/record-only (no live replay/echo path).
   - Settings & custom profiles are saved under %USERPROFILE%\.sound_equilibrium\app_data\
   - Recordings are saved by default under %USERPROFILE%\SoundEquilibriumRecordings\

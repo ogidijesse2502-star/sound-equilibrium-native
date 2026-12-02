@@ -58,7 +58,7 @@ class PlatformCapabilities {
   /// Windows selected-output WASAPI loopback capture (record-only; NOT system-wide processing; pending wiring).
   final CapabilitySupport loopbackCaptureOnly;
 
-  /// Phase 5 whole-computer live processing — strictly gated on Windows 10/11 hardware verification.
+  /// Phase 5 consent-gated virtual routing — available only when the Windows WASAPI adapter is loaded; hardware validation remains pending.
   final CapabilitySupport wholeComputerLiveProcessing;
 
   static PlatformCapabilities forCurrentPlatform({
@@ -132,10 +132,11 @@ class PlatformCapabilities {
               ? 'Windows selected-output WASAPI loopback — CAPTURE & RECORDING ONLY (no playback/render path; NOT system-wide processing; pending Windows hardware verification).'
               : 'Windows WASAPI loopback capture symbols not loaded (capture/record only — NOT system-wide processing).',
         ),
-        wholeComputerLiveProcessing: const CapabilitySupport(
-          supported: false,
-          reason:
-              'Phase 5 GATED / DISABLED: requires Windows 10/11 hardware verification of virtual-endpoint routing, crash/reboot recovery, device changes, bypass, and restore.',
+        wholeComputerLiveProcessing: CapabilitySupport(
+          supported: winStreamsReady,
+          reason: winStreamsReady
+              ? 'Consent-gated virtual endpoint bridge is available. Select CABLE Output capture and a distinct physical render endpoint; Windows defaults are never changed. Physical validation remains pending.'
+              : 'Build/load the Windows WASAPI adapter first. Virtual routing remains unavailable without the native Windows stream DLL.',
         ),
       );
     }
@@ -251,7 +252,7 @@ class PlatformCapabilities {
       ),
       wholeComputerLiveProcessing: const CapabilitySupport(
         supported: false,
-        reason: 'Phase 5 GATED: Windows 10/11 target only, disabled until Windows hardware verification passes.',
+        reason: 'Phase 5 virtual routing is Windows-only and remains unavailable until the native Windows adapter is loaded.',
       ),
     );
   }

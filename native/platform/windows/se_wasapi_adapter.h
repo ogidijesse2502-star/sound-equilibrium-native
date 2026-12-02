@@ -10,7 +10,7 @@
  *   where supported, falling back to IAudioClient::Initialize shared mode.
  * - Separates SE_ROUTE_MIC_MONITOR (capture -> DSP -> optional physical render)
  *   from SE_ROUTE_LOOPBACK_CAPTURE_ONLY (capture & recording ONLY; zero render path).
- * - Hard-gates Phase 5 (SE_ROUTE_WINDOWS_VIRTUAL_BRIDGE_GATED -> SE_ERR_INVALID_STATE).
+ * - Phase 5 virtual bridge requires explicit per-session consent and explicit active endpoint IDs.
  * - RT capture/render threads perform zero locks, zero heap allocations, zero disk I/O,
  *   zero UI calls, and zero unbounded retries.
  */
@@ -44,12 +44,13 @@ typedef struct SeWinDeviceInfo {
 } SeWinDeviceInfo;
 
 typedef struct SeWinStreamConfig {
-  uint32_t route_mode;            /* SE_ROUTE_MIC_MONITOR or SE_ROUTE_LOOPBACK_CAPTURE_ONLY */
-  const char* input_device_id;    /* Capture device ID (MIC_MONITOR) or render device ID (LOOPBACK) */
-  const char* output_device_id;   /* Optional physical render ID (MIC_MONITOR only; ignored/NULL for LOOPBACK) */
+  uint32_t route_mode;            /* MIC_MONITOR, LOOPBACK_CAPTURE_ONLY, or consent-gated VIRTUAL_BRIDGE */
+  const char* input_device_id;    /* Capture endpoint ID; VIRTUAL_BRIDGE requires explicit virtual capture ID */
+  const char* output_device_id;   /* Physical render ID for MIC_MONITOR or VIRTUAL_BRIDGE; ignored for LOOPBACK */
   uint32_t engine_sample_rate_hz; /* Matches SeAudioEngine sample rate (default 48000) */
   uint32_t enable_playback;       /* 1 = render processed audio to output_device_id (MIC_MONITOR only) */
   uint32_t max_recovery_attempts; /* Bounded recovery cap on device loss (clamped [0, 3], default 3) */
+  uint32_t whole_computer_consent; /* Must be 1 for SE_ROUTE_WINDOWS_VIRTUAL_BRIDGE_GATED */
 } SeWinStreamConfig;
 
 typedef struct SeWinStreamStats {
@@ -82,7 +83,7 @@ SE_API int32_t se_win_stream_start(SeAudioEngine* engine, const SeWinStreamConfi
 SE_API int32_t se_win_stream_stop(void);
 SE_API int32_t se_win_stream_get_stats(SeWinStreamStats* out_stats);
 
-/* Phase 5 Gate: strictly 0 until Windows 10/11 hardware & recovery verification passes. */
+/* Returns 1 when the consent-gated virtual endpoint bridge is compiled in. */
 SE_API int32_t se_win_is_phase5_virtual_route_enabled(void);
 
 #ifdef __cplusplus
