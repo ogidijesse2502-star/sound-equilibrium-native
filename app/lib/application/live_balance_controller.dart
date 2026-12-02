@@ -202,6 +202,7 @@ class LiveBalanceController extends ChangeNotifier {
       _statusMessage = null;
       notifyListeners();
     } catch (e) {
+      _wholeComputerConsent = false;
       _status = AudioRouteStatus.error;
       _statusMessage = '$e';
       notifyListeners();

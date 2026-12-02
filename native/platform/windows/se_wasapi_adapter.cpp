@@ -263,6 +263,7 @@ struct WasapiSession {
     if (supervisor_thread.joinable()) {
       supervisor_thread.join();
     }
+    whole_computer_consent = false;
     state.store(SE_WIN_STATE_IDLE, std::memory_order_release);
   }
 };
@@ -340,11 +341,12 @@ HRESULT run_single_wasapi_epoch(WasapiSession* s) {
       LPWSTR render_id = nullptr;
       const HRESULT cap_id_hr = cap_dev->GetId(&capture_id);
       const HRESULT ren_id_hr = ren_dev->GetId(&render_id);
-      const bool same_endpoint = SUCCEEDED(cap_id_hr) && SUCCEEDED(ren_id_hr) &&
-                                 capture_id && render_id && wcscmp(capture_id, render_id) == 0;
+      const bool ids_valid = SUCCEEDED(cap_id_hr) && SUCCEEDED(ren_id_hr) &&
+                             capture_id && render_id;
+      const bool same_endpoint = ids_valid && wcscmp(capture_id, render_id) == 0;
       if (capture_id) CoTaskMemFree(capture_id);
       if (render_id) CoTaskMemFree(render_id);
-      if (same_endpoint) {
+      if (!ids_valid || same_endpoint) {
         if (need_uninit) CoUninitialize();
         return E_INVALIDARG;
       }
