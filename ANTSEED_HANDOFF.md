@@ -17,7 +17,7 @@ This document is an engineering handover draft, not a declaration that Phase 5 i
 | VB-CABLE driver on PLM | Installed / enumerated | CABLE Input, CABLE Output and CABLE In 16ch report `OK`; no default device change was made. |
 | Phase 5 virtual-endpoint WASAPI bridge | Implemented in working tree; unverified | Separate consent-gated capture/render route now uses explicit active capture and render endpoint IDs and the existing DSP/ring/resampler/recovery pipeline. Await Windows CI and PLM physical tests before production use. |
 | Physical routing, bypass, device loss, recovery, device switching and restart tests | Not run | Requires a Windows build and an explicitly consented, reversible audio-routing session on PLM. |
-| Oracle independent review | Pending | Independent review must examine the new route and Windows CI artifacts before acceptance. |
+| Oracle source review | Completed (conditional) | `docs/ORACLE_PHASE5_SOURCE_REVIEW.md`; source-level only. Separate peer/human review and all Windows/PLM validation remain pending. |
 
 ## Phase 5 target architecture
 
@@ -51,7 +51,7 @@ WASAPI loopback capture is not this route: it is capture/recording only and must
 4. Implemented in source: virtual capture -> DSP -> lock-free ring -> WASAPI render uses existing bounded drift and recovery machinery.
 5. Existing atomic DSP configuration supplies runtime processed/dry bypass; confirm it during Windows live-stream tests.
 6. Implemented in app source: explicit consent checkbox, virtual capture/render endpoint selection and manual default-device restoration instructions.
-7. Pending: add/run automated Windows tests for missing consent, inactive/wrong-flow endpoints, start/stop idempotence, bypass and failure cleanup.
+7. Added Windows API guard tests for missing consent and missing endpoint IDs. Pending: inactive/wrong-flow endpoint tests, start/stop idempotence, bypass and failure-cleanup tests.
 8. Build the Windows app and native DLL, stage them without overwriting unrelated PLM files, then run controlled physical tests.
 9. Record measured latency, underruns/overruns, recovery attempts, endpoint IDs, Windows version, and test outcomes.
 10. Oracle performs an independent code and evidence review before Antseed accepts implementation ownership.
