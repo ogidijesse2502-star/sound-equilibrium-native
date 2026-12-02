@@ -20,6 +20,8 @@
 #include <windows.h>
 #include <audioclient.h>
 #include <avrt.h>
+#include <initguid.h>
+#include <propkeydef.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include <ksmedia.h>
 #include <mmdeviceapi.h>

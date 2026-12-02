@@ -51,7 +51,7 @@ void main() {
     });
 
     test('duplicateAsCustom creates mutable custom copy without mutating factory', () {
-      const factory = SoundProfile.factoryProfiles[0];
+      final factory = SoundProfile.factoryProfiles.first;
       final copy = factory.duplicateAsCustom(newId: 'custom-1', newName: 'My Balanced');
       expect(copy.isFactory, isFalse);
       expect(factory.isFactory, isTrue);
@@ -59,7 +59,7 @@ void main() {
     });
 
     test('strengthPreset distinguishes Gentle/Balanced/Strong from Custom cleanly', () {
-      const balanced = SoundProfile.factoryProfiles[0];
+      final balanced = SoundProfile.factoryProfiles.first;
       expect(balanced.strengthPreset, BalanceStrengthPreset.balanced);
       final tweaked = balanced.copyWith(maxBoostDb: 10.0);
       expect(tweaked.strengthPreset, BalanceStrengthPreset.custom);
