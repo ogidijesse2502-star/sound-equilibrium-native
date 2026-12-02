@@ -836,13 +836,24 @@ void test_phase4_recording_and_concurrency() {
   assert(se_recorder_pause(eng) == SE_OK);
   std::this_thread::sleep_for(std::chrono::milliseconds(100));
   assert(se_recorder_resume(eng) == SE_OK);
-  std::this_thread::sleep_for(std::chrono::milliseconds(250));
+  /*
+   * Wait for the same minimum recorded-frame invariant rather than assuming
+   * Windows and Linux schedule the test-signal worker at identical rates.
+   * The deadline is bounded; the required >10,000-frame assertion is unchanged.
+   */
+  const auto frame_deadline = std::chrono::steady_clock::now() +
+                              std::chrono::seconds(3);
+  SeRecordingStatus st{};
+  do {
+    assert(se_recorder_get_status(eng, &st) == SE_OK);
+    if (st.frames_written > 10000u) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  } while (std::chrono::steady_clock::now() < frame_deadline);
 
   done.store(true, std::memory_order_release);
   ui_stress.join();
 
   assert(se_recorder_stop(eng, nullptr) == SE_OK);
-  SeRecordingStatus st{};
   assert(se_recorder_get_status(eng, &st) == SE_OK);
   assert(st.active == 0u);
   assert(st.frames_written > 10000u);
