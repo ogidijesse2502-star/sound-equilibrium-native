@@ -208,9 +208,9 @@ class LiveBalanceScreen extends StatelessWidget {
                                   labelText: controller.routeMode == LiveRouteMode.windowsWholeComputerGated
                                       ? 'Virtual Capture Endpoint (e.g. CABLE Output)'
                                       : 'Input Microphone / Line-In',
-                                  border: OutlineInputBorder(),
+                                  border: const OutlineInputBorder(),
                                   isDense: true,
-                                  contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                                  contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
                                 ),
                                 child: DropdownButtonHideUnderline(
                                   child: DropdownButton<AudioDevice?>(
