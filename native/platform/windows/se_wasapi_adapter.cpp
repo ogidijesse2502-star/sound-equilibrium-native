@@ -18,7 +18,6 @@
 #include "se_stream_bridge.hpp"
 
 #include <windows.h>
-#include <initguid.h>
 #include <audioclient.h>
 #include <avrt.h>
 #include <functiondiscoverykeys_devpkey.h>

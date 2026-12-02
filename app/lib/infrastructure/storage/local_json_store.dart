@@ -29,11 +29,13 @@ class LocalJsonStore implements AppStore {
   @override
   String? get storageNotice => null;
 
+  @override
   Future<void> setRecordingsDir(String path) async {
     _recordingsDir = Directory(path);
     await _recordingsDir.create(recursive: true);
   }
 
+  @override
   Future<void> ensureDirectories() async {
     await _appDataDir.create(recursive: true);
     await _recordingsDir.create(recursive: true);
@@ -45,6 +47,7 @@ class LocalJsonStore implements AppStore {
 
   /* --- Phase 1: Room Analyzer Persistence --- */
 
+  @override
   Future<SystemProfile> loadSystemProfile() async {
     await ensureDirectories();
     if (!await _systemProfileFile.exists()) {
@@ -66,12 +69,14 @@ class LocalJsonStore implements AppStore {
     }
   }
 
+  @override
   Future<void> saveSystemProfile(SystemProfile profile) async {
     await ensureDirectories();
     const encoder = JsonEncoder.withIndent('  ');
     await _systemProfileFile.writeAsString(encoder.convert(profile.toJson()));
   }
 
+  @override
   Future<List<AnalyzerSession>> loadAnalyzerSessions() async {
     await ensureDirectories();
     if (!await _analyzerSessionsFile.exists()) return [];
@@ -87,6 +92,7 @@ class LocalJsonStore implements AppStore {
     }
   }
 
+  @override
   Future<void> saveAnalyzerSessions(List<AnalyzerSession> sessions) async {
     await ensureDirectories();
     const encoder = JsonEncoder.withIndent('  ');
@@ -94,8 +100,9 @@ class LocalJsonStore implements AppStore {
         .writeAsString(encoder.convert(sessions.map((s) => s.toJson()).toList()));
   }
 
-  /* --- Phase 3: Custom SoundProfile Persistence (Factory profiles are read-only constants) --- */
+  /* --- Phase 3: Custom SoundProfile Persistence (Factory profiles are immutable constants) --- */
 
+  @override
   Future<List<SoundProfile>> loadCustomSoundProfiles() async {
     await ensureDirectories();
     if (!await _customProfilesFile.exists()) return [];
@@ -112,6 +119,7 @@ class LocalJsonStore implements AppStore {
     }
   }
 
+  @override
   Future<void> saveCustomSoundProfiles(List<SoundProfile> customProfiles) async {
     await ensureDirectories();
     const encoder = JsonEncoder.withIndent('  ');
@@ -121,6 +129,7 @@ class LocalJsonStore implements AppStore {
 
   /* --- Phase 4: Recording Library Discovery (reads .meta.json sidecars in user recording folder) --- */
 
+  @override
   Future<List<RecordingRecord>> scanRecordingLibrary() async {
     await ensureDirectories();
     if (!await _recordingsDir.exists()) return [];

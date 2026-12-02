@@ -49,23 +49,16 @@ endfunction()
 set(FLUTTER_MANAGED_DIR "${CMAKE_CURRENT_SOURCE_DIR}/flutter")
 add_subdirectory(${FLUTTER_MANAGED_DIR})
 
-# Application build; see runner/CMakeLists.txt.
-add_subdirectory("runner")
-
 # Native C++17 / Windows WASAPI audio engine (se_audio_engine.dll).
-# Built directly as part of the Flutter Windows app and installed beside sound_equilibrium.exe.
+# Define it before the runner so the runner can link and stage the target.
 set(SE_BUILD_NATIVE_TESTS OFF CACHE BOOL "Skip standalone test executable during Flutter app build" FORCE)
 add_subdirectory(
   "${CMAKE_CURRENT_SOURCE_DIR}/../../native/platform/windows"
   "${CMAKE_CURRENT_BINARY_DIR}/se_audio_engine_windows"
 )
-add_dependencies(${BINARY_NAME} se_audio_engine)
-add_custom_command(TARGET ${BINARY_NAME} POST_BUILD
-  COMMAND ${CMAKE_COMMAND} -E copy_if_different
-    "$<TARGET_FILE:se_audio_engine>"
-    "$<TARGET_FILE_DIR:${BINARY_NAME}>"
-  COMMENT "Bundling se_audio_engine.dll alongside ${BINARY_NAME}.exe"
-)
+
+# Application build; see runner/CMakeLists.txt.
+add_subdirectory("runner")
 
 # Generated plugin build rules, which manage building the plugins and adding
 # them to the application.

@@ -1,10 +1,10 @@
-/// Phase 3 Versioned SoundProfile Domain Model (schemaVersion = 1).
-/// Strictly separated from Room Analyzer equipment/room SystemProfile data.
-///
-/// Enforced sign invariants matching native/engine/include/se_audio_engine.h:
-/// - maxBoostDb >= 0.0 ([0.0, 12.0] dB)
-/// - maxCutDb   >= 0.0 ([0.0, 24.0] dB)
-/// - outputTrimDb <= 0.0 ([-24.0, 0.0] dB — attenuation-only pre-limiter trim; limiter runs strictly last)
+// Phase 3 Versioned SoundProfile Domain Model (schemaVersion = 1).
+// Strictly separated from Room Analyzer equipment/room SystemProfile data.
+//
+// Enforced sign invariants matching native/engine/include/se_audio_engine.h:
+// - maxBoostDb >= 0.0 ([0.0, 12.0] dB)
+// - maxCutDb   >= 0.0 ([0.0, 24.0] dB)
+// - outputTrimDb <= 0.0 ([-24.0, 0.0] dB — attenuation-only pre-limiter trim; limiter runs strictly last)
 
 enum BalanceStrengthPreset {
   gentle('Gentle', 0.25, 4.0, 8.0),
@@ -52,7 +52,7 @@ class SoundProfile {
     this.limiterEnabled = true,
     this.limiterCeilingDbfs = -1.0,
     this.limiterReleaseMs = 60.0,
-  }) : assert(eqBandGainsDb.length == 10);
+  });
 
   static const int currentSchemaVersion = 1;
   static const int eqBandCount = 10;

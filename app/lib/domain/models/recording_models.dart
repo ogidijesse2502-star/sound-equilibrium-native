@@ -1,4 +1,4 @@
-/// Phase 4 Recording domain models & sidecar metadata representation.
+// Phase 4 Recording domain models & sidecar metadata representation.
 
 enum RecordingTrackSelection {
   raw('Raw Input Only'),
