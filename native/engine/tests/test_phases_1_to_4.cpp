@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <filesystem>
 #include <iostream>
 #include <new>
 #include <string>
@@ -57,6 +58,17 @@ __attribute__((noinline)) void operator delete(void* p, std::size_t) noexcept {
 #endif
 
 namespace {
+
+namespace fs = std::filesystem;
+
+std::string make_test_output_dir(const char* name) {
+  const fs::path dir = fs::temp_directory_path() / name;
+  std::error_code ec;
+  fs::create_directories(dir, ec);
+  assert(!ec);
+  assert(fs::is_directory(dir));
+  return dir.string();
+}
 
 constexpr float kPi = 3.14159265358979323846f;
 
@@ -788,9 +800,7 @@ void test_phase4_recording_and_concurrency() {
   assert(se_audio_engine_set_meter_callback(eng, on_meter_frame, nullptr, 20) == SE_OK);
   assert(se_audio_engine_start_test_signal(eng) == SE_OK);
 
-  const std::string out_dir = "/tmp/se_phase4_test_rec";
-  std::string mkdir_cmd = "mkdir -p " + out_dir;
-  assert(std::system(mkdir_cmd.c_str()) == 0);
+  const std::string out_dir = make_test_output_dir("se_phase4_test_rec");
 
   SeRecordingRequest req{};
   req.output_dir = out_dir.c_str();
@@ -1076,9 +1086,7 @@ void test_independent_clock_drift_long_run_synthetic() {
  *     patched headers & .meta.json reporting writeError + partialFilePreserved.
  */
 void test_wav_finalization_device_loss_overflow_and_disk_failure() {
-  const std::string out_dir = "/tmp/se_phase4_fault_rec";
-  std::string mkdir_cmd = "mkdir -p " + out_dir;
-  assert(std::system(mkdir_cmd.c_str()) == 0);
+  const std::string out_dir = make_test_output_dir("se_phase4_fault_rec");
 
   auto verify_wav_strict = [](const std::string& path, uint32_t expected_block_align,
                               uint32_t& out_data_bytes) {
@@ -1324,8 +1332,7 @@ void test_rt_path_zero_allocations() {
   assert(se_profile_get_factory_preset(SE_PROFILE_SPEECH_PODCAST, &speech) == SE_OK);
   assert(se_audio_engine_apply_config(eng, &speech) == SE_OK);
 
-  const std::string out_dir = "/tmp/se_rt_alloc_test";
-  assert(std::system(("mkdir -p " + out_dir).c_str()) == 0);
+  const std::string out_dir = make_test_output_dir("se_rt_alloc_test");
 
   SeRecordingRequest req{};
   req.output_dir = out_dir.c_str();
