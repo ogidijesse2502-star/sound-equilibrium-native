@@ -93,7 +93,14 @@ class MeterPanel extends StatelessWidget {
                 'mix 0x${streamHealth.captureGetmixformatHresult.toRadixString(16)}, '
                 'next 0x${streamHealth.captureLastGetnextHresult.toRadixString(16)}, '
                 'buffer 0x${streamHealth.captureLastGetbufferHresult.toRadixString(16)}, '
-                'release 0x${streamHealth.captureLastReleasebufferHresult.toRadixString(16)}',
+                'release 0x${streamHealth.captureLastReleasebufferHresult.toRadixString(16)}; '
+                'DSP calls ${streamHealth.dspProcessBlockCalls}; in nz ${streamHealth.dspInputNonzeroSamples} '
+                'peak ${(streamHealth.dspInputPeakAbsMicrounits / 1000000.0).toStringAsFixed(4)}; '
+                'out nz ${streamHealth.dspOutputNonzeroSamples} '
+                'peak ${(streamHealth.dspOutputPeakAbsMicrounits / 1000000.0).toStringAsFixed(4)}; '
+                'native meter #${streamHealth.meterSequence} '
+                'in ${streamHealth.meterInputPeakDbfs.toStringAsFixed(1)} dBFS '
+                'out ${streamHealth.meterOutputPeakDbfs.toStringAsFixed(1)} dBFS',
                 style: const TextStyle(fontSize: 10, color: AppTheme.textSecondary, fontFamily: 'monospace'),
               ),
             ],

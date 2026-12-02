@@ -88,6 +88,14 @@ typedef struct SeWinStreamStats {
   uint32_t capture_format_block_align;
   uint32_t capture_format_tag;
   uint32_t capture_format_subtype; /* 1 = IEEE float, 2 = PCM, 0 = other */
+  uint32_t dsp_process_block_calls;
+  uint32_t dsp_input_nonzero_samples;
+  uint32_t dsp_input_peak_abs_microunits;
+  uint32_t dsp_output_nonzero_samples;
+  uint32_t dsp_output_peak_abs_microunits;
+  uint64_t meter_sequence;
+  float meter_input_peak_dbfs;
+  float meter_output_peak_dbfs;
 } SeWinStreamStats;
 
 SE_API int32_t se_win_enumerate_devices(uint32_t capture_flow,

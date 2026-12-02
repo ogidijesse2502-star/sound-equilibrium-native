@@ -257,6 +257,14 @@ final class _SeWinStreamStats extends Struct {
   @Uint32() external int captureFormatBlockAlign;
   @Uint32() external int captureFormatTag;
   @Uint32() external int captureFormatSubtype;
+  @Uint32() external int dspProcessBlockCalls;
+  @Uint32() external int dspInputNonzeroSamples;
+  @Uint32() external int dspInputPeakAbsMicrounits;
+  @Uint32() external int dspOutputNonzeroSamples;
+  @Uint32() external int dspOutputPeakAbsMicrounits;
+  @Uint64() external int meterSequence;
+  @Float() external double meterInputPeakDbfs;
+  @Float() external double meterOutputPeakDbfs;
 }
 
 typedef _MeterCbNative = Void Function(Pointer<_SeMeterFrame>, Pointer<Void>);
@@ -537,6 +545,14 @@ class NativeFfiAudioEngine implements AudioEngineGateway {
         captureFormatBlockAlign: s.captureFormatBlockAlign,
         captureFormatTag: s.captureFormatTag,
         captureFormatSubtype: s.captureFormatSubtype,
+        dspProcessBlockCalls: s.dspProcessBlockCalls,
+        dspInputNonzeroSamples: s.dspInputNonzeroSamples,
+        dspInputPeakAbsMicrounits: s.dspInputPeakAbsMicrounits,
+        dspOutputNonzeroSamples: s.dspOutputNonzeroSamples,
+        dspOutputPeakAbsMicrounits: s.dspOutputPeakAbsMicrounits,
+        meterSequence: s.meterSequence,
+        meterInputPeakDbfs: s.meterInputPeakDbfs,
+        meterOutputPeakDbfs: s.meterOutputPeakDbfs,
       );
     } finally {
       calloc.free(statsPtr);

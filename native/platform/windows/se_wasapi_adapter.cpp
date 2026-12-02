@@ -275,6 +275,11 @@ struct WasapiSession {
   std::atomic<uint32_t> capture_format_block_align{0u};
   std::atomic<uint32_t> capture_format_tag{0u};
   std::atomic<uint32_t> capture_format_subtype{0u};
+  std::atomic<uint32_t> dsp_process_block_calls{0u};
+  std::atomic<uint32_t> dsp_input_nonzero_samples{0u};
+  std::atomic<uint32_t> dsp_input_peak_abs_microunits{0u};
+  std::atomic<uint32_t> dsp_output_nonzero_samples{0u};
+  std::atomic<uint32_t> dsp_output_peak_abs_microunits{0u};
 
   se::StereoStreamRing<16384> bridge_ring;
   se::ClockDriftController drift_controller;
@@ -759,7 +764,43 @@ HRESULT run_single_wasapi_epoch(WasapiSession* s) {
           }
 
           if (eng_frames > 0u) {
+            uint32_t dsp_in_nonzero = 0u;
+            uint32_t dsp_in_peak = 0u;
+            for (uint32_t sample_i = 0u; sample_i < eng_frames * 2u; ++sample_i) {
+              const float sample = eng_in[sample_i];
+              const float abs_sample = std::fabs(sample);
+              if (sample != 0.0f) ++dsp_in_nonzero;
+              const uint32_t scaled = static_cast<uint32_t>(std::min<float>(
+                  4294967.0f, abs_sample * 1000000.0f));
+              dsp_in_peak = std::max(dsp_in_peak, scaled);
+            }
+            s->dsp_input_nonzero_samples.fetch_add(dsp_in_nonzero, std::memory_order_relaxed);
+            uint32_t old_in_peak = s->dsp_input_peak_abs_microunits.load(std::memory_order_relaxed);
+            while (dsp_in_peak > old_in_peak &&
+                   !s->dsp_input_peak_abs_microunits.compare_exchange_weak(
+                       old_in_peak, dsp_in_peak, std::memory_order_relaxed,
+                       std::memory_order_relaxed)) {}
+
+            s->dsp_process_block_calls.fetch_add(1u, std::memory_order_relaxed);
             se_audio_engine_process_block(s->engine, eng_in, dsp_out_buf.data(), eng_frames);
+
+            uint32_t dsp_out_nonzero = 0u;
+            uint32_t dsp_out_peak = 0u;
+            for (uint32_t sample_i = 0u; sample_i < eng_frames * 2u; ++sample_i) {
+              const float sample = dsp_out_buf[sample_i];
+              const float abs_sample = std::fabs(sample);
+              if (sample != 0.0f) ++dsp_out_nonzero;
+              const uint32_t scaled = static_cast<uint32_t>(std::min<float>(
+                  4294967.0f, abs_sample * 1000000.0f));
+              dsp_out_peak = std::max(dsp_out_peak, scaled);
+            }
+            s->dsp_output_nonzero_samples.fetch_add(dsp_out_nonzero, std::memory_order_relaxed);
+            uint32_t old_out_peak = s->dsp_output_peak_abs_microunits.load(std::memory_order_relaxed);
+            while (dsp_out_peak > old_out_peak &&
+                   !s->dsp_output_peak_abs_microunits.compare_exchange_weak(
+                       old_out_peak, dsp_out_peak, std::memory_order_relaxed,
+                       std::memory_order_relaxed)) {}
+
             if (do_render) {
               const uint32_t dropped =
                   s->bridge_ring.push_interleaved(dsp_out_buf.data(), eng_frames);
@@ -1026,6 +1067,11 @@ SE_API int32_t se_win_stream_start(SeAudioEngine* engine, const SeWinStreamConfi
   g_session.capture_format_block_align.store(0u, std::memory_order_relaxed);
   g_session.capture_format_tag.store(0u, std::memory_order_relaxed);
   g_session.capture_format_subtype.store(0u, std::memory_order_relaxed);
+  g_session.dsp_process_block_calls.store(0u, std::memory_order_relaxed);
+  g_session.dsp_input_nonzero_samples.store(0u, std::memory_order_relaxed);
+  g_session.dsp_input_peak_abs_microunits.store(0u, std::memory_order_relaxed);
+  g_session.dsp_output_nonzero_samples.store(0u, std::memory_order_relaxed);
+  g_session.dsp_output_peak_abs_microunits.store(0u, std::memory_order_relaxed);
   g_session.bridge_ring.reset();
 
   g_session.supervisor_thread = std::thread(supervisor_loop, &g_session);
@@ -1074,6 +1120,21 @@ SE_API int32_t se_win_stream_get_stats(SeWinStreamStats* out_stats) {
   out_stats->capture_format_block_align = g_session.capture_format_block_align.load(std::memory_order_relaxed);
   out_stats->capture_format_tag = g_session.capture_format_tag.load(std::memory_order_relaxed);
   out_stats->capture_format_subtype = g_session.capture_format_subtype.load(std::memory_order_relaxed);
+  out_stats->dsp_process_block_calls = g_session.dsp_process_block_calls.load(std::memory_order_relaxed);
+  out_stats->dsp_input_nonzero_samples = g_session.dsp_input_nonzero_samples.load(std::memory_order_relaxed);
+  out_stats->dsp_input_peak_abs_microunits = g_session.dsp_input_peak_abs_microunits.load(std::memory_order_relaxed);
+  out_stats->dsp_output_nonzero_samples = g_session.dsp_output_nonzero_samples.load(std::memory_order_relaxed);
+  out_stats->dsp_output_peak_abs_microunits = g_session.dsp_output_peak_abs_microunits.load(std::memory_order_relaxed);
+  SeMeterFrame meter{};
+  if (g_session.engine && se_audio_engine_read_meters(g_session.engine, &meter) == SE_OK) {
+    out_stats->meter_sequence = meter.sequence;
+    out_stats->meter_input_peak_dbfs = std::max(meter.input_peak_dbfs_l, meter.input_peak_dbfs_r);
+    out_stats->meter_output_peak_dbfs = std::max(meter.output_peak_dbfs_l, meter.output_peak_dbfs_r);
+  } else {
+    out_stats->meter_sequence = 0u;
+    out_stats->meter_input_peak_dbfs = -120.0f;
+    out_stats->meter_output_peak_dbfs = -120.0f;
+  }
   return SE_OK;
 }
 
