@@ -122,7 +122,8 @@ HRESULT init_shared_client(IMMDevice* device,
                            ComPtr<IAudioClient3>& out_client,
                            WAVEFORMATEX** out_mix_fmt,
                            uint32_t& out_period_frames,
-                           uint32_t& out_used_v3) {
+                           uint32_t& out_used_v3,
+                           std::atomic<int32_t>* mix_format_hresult = nullptr) {
   out_period_frames = 0u;
   out_used_v3 = 0u;
 
@@ -131,6 +132,9 @@ HRESULT init_shared_client(IMMDevice* device,
   if (FAILED(hr)) return hr;
 
   hr = out_client->GetMixFormat(out_mix_fmt);
+  if (mix_format_hresult) {
+    mix_format_hresult->store(static_cast<int32_t>(hr), std::memory_order_release);
+  }
   if (FAILED(hr) || !(*out_mix_fmt)) return FAILED(hr) ? hr : E_FAIL;
 
   const DWORD flags = is_loopback
@@ -253,6 +257,24 @@ struct WasapiSession {
   std::atomic<uint32_t> render_v3{0u};
   std::atomic<uint32_t> recovery_attempts{0u};
   std::atomic<int32_t> last_hr{S_OK};
+
+  // Capture-path diagnostics: lock-free counters only; no logging or allocation in RT.
+  std::atomic<uint32_t> capture_getnext_calls{0u};
+  std::atomic<uint32_t> capture_packet_count{0u};
+  std::atomic<uint32_t> capture_frames{0u};
+  std::atomic<uint32_t> capture_silent_packets{0u};
+  std::atomic<uint32_t> capture_null_data_packets{0u};
+  std::atomic<uint32_t> capture_nonzero_samples{0u};
+  std::atomic<uint32_t> capture_peak_abs_microunits{0u};
+  std::atomic<int32_t> capture_last_getnext_hr{S_OK};
+  std::atomic<int32_t> capture_last_getbuffer_hr{S_OK};
+  std::atomic<int32_t> capture_last_releasebuffer_hr{S_OK};
+  std::atomic<int32_t> capture_getmixformat_hr{S_OK};
+  std::atomic<uint32_t> capture_format_channels{0u};
+  std::atomic<uint32_t> capture_format_bits{0u};
+  std::atomic<uint32_t> capture_format_block_align{0u};
+  std::atomic<uint32_t> capture_format_tag{0u};
+  std::atomic<uint32_t> capture_format_subtype{0u};
 
   se::StereoStreamRing<16384> bridge_ring;
   se::ClockDriftController drift_controller;
@@ -385,8 +407,24 @@ HRESULT run_single_wasapi_epoch(WasapiSession* s) {
   WAVEFORMATEX* cap_mix = nullptr;
   uint32_t cap_period_frames = 0, cap_v3 = 0;
   hr = init_shared_client(cap_dev.Get(), is_loopback, cap_event, cap_client, &cap_mix,
-                          cap_period_frames, cap_v3);
+                          cap_period_frames, cap_v3, &s->capture_getmixformat_hr);
   se::SampleFormat cap_fmt = se::SampleFormat::kFloat32;
+  if (SUCCEEDED(hr) && cap_mix) {
+    s->capture_format_channels.store(cap_mix->nChannels, std::memory_order_relaxed);
+    s->capture_format_bits.store(cap_mix->wBitsPerSample, std::memory_order_relaxed);
+    s->capture_format_block_align.store(cap_mix->nBlockAlign, std::memory_order_relaxed);
+    s->capture_format_tag.store(cap_mix->wFormatTag, std::memory_order_relaxed);
+    uint32_t subtype = 0u;
+    if (cap_mix->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) subtype = 1u;
+    else if (cap_mix->wFormatTag == WAVE_FORMAT_PCM) subtype = 2u;
+    else if (cap_mix->wFormatTag == WAVE_FORMAT_EXTENSIBLE &&
+             cap_mix->cbSize >= (sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX))) {
+      const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(cap_mix);
+      if (IsEqualGUID(ext->SubFormat, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT)) subtype = 1u;
+      else if (IsEqualGUID(ext->SubFormat, KSDATAFORMAT_SUBTYPE_PCM)) subtype = 2u;
+    }
+    s->capture_format_subtype.store(subtype, std::memory_order_relaxed);
+  }
   if (SUCCEEDED(hr) && !detect_sample_format(cap_mix, cap_fmt)) {
     hr = AUDCLNT_E_UNSUPPORTED_FORMAT;
   }
@@ -645,6 +683,8 @@ HRESULT run_single_wasapi_epoch(WasapiSession* s) {
 
       UINT32 packet_frames = 0;
       HRESULT chr = cap_reader->GetNextPacketSize(&packet_frames);
+      s->capture_getnext_calls.fetch_add(1u, std::memory_order_relaxed);
+      s->capture_last_getnext_hr.store(static_cast<int32_t>(chr), std::memory_order_relaxed);
       if (FAILED(chr)) {
         rt_error.store(static_cast<int32_t>(chr), std::memory_order_release);
         break;
@@ -661,6 +701,7 @@ HRESULT run_single_wasapi_epoch(WasapiSession* s) {
         UINT32 frames = 0;
         DWORD flags = 0;
         chr = cap_reader->GetBuffer(&data, &frames, &flags, nullptr, nullptr);
+        s->capture_last_getbuffer_hr.store(static_cast<int32_t>(chr), std::memory_order_relaxed);
         if (FAILED(chr)) {
           rt_error.store(static_cast<int32_t>(chr), std::memory_order_release);
           break;
@@ -670,6 +711,14 @@ HRESULT run_single_wasapi_epoch(WasapiSession* s) {
           se_audio_engine_report_xrun(s->engine);
         }
 
+        s->capture_packet_count.fetch_add(1u, std::memory_order_relaxed);
+        s->capture_frames.fetch_add(frames, std::memory_order_relaxed);
+        if ((flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0) {
+          s->capture_silent_packets.fetch_add(1u, std::memory_order_relaxed);
+        }
+        if (data == nullptr) {
+          s->capture_null_data_packets.fetch_add(1u, std::memory_order_relaxed);
+        }
         const bool is_silent = ((flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0) || (data == nullptr);
 
         /* Slice large packets into <= kMaxCapSubChunkFrames chunks (zero truncation on upsampling) */
@@ -681,6 +730,24 @@ HRESULT run_single_wasapi_epoch(WasapiSession* s) {
           } else {
             const BYTE* sub_ptr = data + static_cast<size_t>(offset) * cap_block_align;
             se::convert_to_stereo_float32(sub_ptr, sub, cap_ch, cap_fmt, cap_stereo_buf.data());
+          }
+          if (!is_silent) {
+            uint32_t nonzero_samples = 0u;
+            uint32_t peak_abs_microunits = 0u;
+            for (uint32_t sample_i = 0u; sample_i < sub * 2u; ++sample_i) {
+              const float sample = cap_stereo_buf[sample_i];
+              const float abs_sample = std::fabs(sample);
+              if (sample != 0.0f) ++nonzero_samples;
+              const uint32_t scaled = static_cast<uint32_t>(std::min<float>(
+                  4294967.0f, abs_sample * 1000000.0f));
+              peak_abs_microunits = std::max(peak_abs_microunits, scaled);
+            }
+            s->capture_nonzero_samples.fetch_add(nonzero_samples, std::memory_order_relaxed);
+            uint32_t previous = s->capture_peak_abs_microunits.load(std::memory_order_relaxed);
+            while (peak_abs_microunits > previous &&
+                   !s->capture_peak_abs_microunits.compare_exchange_weak(
+                       previous, peak_abs_microunits, std::memory_order_relaxed,
+                       std::memory_order_relaxed)) {}
           }
 
           const float* eng_in = cap_stereo_buf.data();
@@ -704,9 +771,16 @@ HRESULT run_single_wasapi_epoch(WasapiSession* s) {
           offset += sub;
         }
 
-        cap_reader->ReleaseBuffer(frames);
+        chr = cap_reader->ReleaseBuffer(frames);
+        s->capture_last_releasebuffer_hr.store(static_cast<int32_t>(chr), std::memory_order_relaxed);
+        if (FAILED(chr)) {
+          rt_error.store(static_cast<int32_t>(chr), std::memory_order_release);
+          break;
+        }
 
         chr = cap_reader->GetNextPacketSize(&packet_frames);
+        s->capture_getnext_calls.fetch_add(1u, std::memory_order_relaxed);
+        s->capture_last_getnext_hr.store(static_cast<int32_t>(chr), std::memory_order_relaxed);
         if (FAILED(chr)) {
           rt_error.store(static_cast<int32_t>(chr), std::memory_order_release);
           break;
@@ -936,6 +1010,22 @@ SE_API int32_t se_win_stream_start(SeAudioEngine* engine, const SeWinStreamConfi
   g_session.stop_requested.store(0u, std::memory_order_release);
   g_session.state.store(SE_WIN_STATE_STARTING, std::memory_order_release);
   g_session.last_hr.store(S_OK, std::memory_order_release);
+  g_session.capture_getnext_calls.store(0u, std::memory_order_relaxed);
+  g_session.capture_packet_count.store(0u, std::memory_order_relaxed);
+  g_session.capture_frames.store(0u, std::memory_order_relaxed);
+  g_session.capture_silent_packets.store(0u, std::memory_order_relaxed);
+  g_session.capture_null_data_packets.store(0u, std::memory_order_relaxed);
+  g_session.capture_nonzero_samples.store(0u, std::memory_order_relaxed);
+  g_session.capture_peak_abs_microunits.store(0u, std::memory_order_relaxed);
+  g_session.capture_last_getnext_hr.store(S_OK, std::memory_order_relaxed);
+  g_session.capture_last_getbuffer_hr.store(S_OK, std::memory_order_relaxed);
+  g_session.capture_last_releasebuffer_hr.store(S_OK, std::memory_order_relaxed);
+  g_session.capture_getmixformat_hr.store(S_OK, std::memory_order_relaxed);
+  g_session.capture_format_channels.store(0u, std::memory_order_relaxed);
+  g_session.capture_format_bits.store(0u, std::memory_order_relaxed);
+  g_session.capture_format_block_align.store(0u, std::memory_order_relaxed);
+  g_session.capture_format_tag.store(0u, std::memory_order_relaxed);
+  g_session.capture_format_subtype.store(0u, std::memory_order_relaxed);
   g_session.bridge_ring.reset();
 
   g_session.supervisor_thread = std::thread(supervisor_loop, &g_session);
@@ -968,6 +1058,22 @@ SE_API int32_t se_win_stream_get_stats(SeWinStreamStats* out_stats) {
   out_stats->recovery_attempts = g_session.recovery_attempts.load(std::memory_order_relaxed);
   out_stats->drift_applied_ppm = g_session.drift_controller.applied_ppm();
   out_stats->last_hresult = g_session.last_hr.load(std::memory_order_acquire);
+  out_stats->capture_getnext_calls = g_session.capture_getnext_calls.load(std::memory_order_relaxed);
+  out_stats->capture_packet_count = g_session.capture_packet_count.load(std::memory_order_relaxed);
+  out_stats->capture_frames = g_session.capture_frames.load(std::memory_order_relaxed);
+  out_stats->capture_silent_packets = g_session.capture_silent_packets.load(std::memory_order_relaxed);
+  out_stats->capture_null_data_packets = g_session.capture_null_data_packets.load(std::memory_order_relaxed);
+  out_stats->capture_nonzero_samples = g_session.capture_nonzero_samples.load(std::memory_order_relaxed);
+  out_stats->capture_peak_abs_microunits = g_session.capture_peak_abs_microunits.load(std::memory_order_relaxed);
+  out_stats->capture_last_getnext_hresult = g_session.capture_last_getnext_hr.load(std::memory_order_relaxed);
+  out_stats->capture_last_getbuffer_hresult = g_session.capture_last_getbuffer_hr.load(std::memory_order_relaxed);
+  out_stats->capture_last_releasebuffer_hresult = g_session.capture_last_releasebuffer_hr.load(std::memory_order_relaxed);
+  out_stats->capture_getmixformat_hresult = g_session.capture_getmixformat_hr.load(std::memory_order_relaxed);
+  out_stats->capture_format_channels = g_session.capture_format_channels.load(std::memory_order_relaxed);
+  out_stats->capture_format_bits = g_session.capture_format_bits.load(std::memory_order_relaxed);
+  out_stats->capture_format_block_align = g_session.capture_format_block_align.load(std::memory_order_relaxed);
+  out_stats->capture_format_tag = g_session.capture_format_tag.load(std::memory_order_relaxed);
+  out_stats->capture_format_subtype = g_session.capture_format_subtype.load(std::memory_order_relaxed);
   return SE_OK;
 }
 

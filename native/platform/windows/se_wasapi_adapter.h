@@ -72,6 +72,22 @@ typedef struct SeWinStreamStats {
   uint32_t recovery_attempts;
   float drift_applied_ppm;        /* Bounded [-500, +500] ppm adaptive drift rate correction */
   int32_t last_hresult;
+  uint32_t capture_getnext_calls;
+  uint32_t capture_packet_count;
+  uint32_t capture_frames;
+  uint32_t capture_silent_packets;
+  uint32_t capture_null_data_packets;
+  uint32_t capture_nonzero_samples;
+  uint32_t capture_peak_abs_microunits;
+  int32_t capture_last_getnext_hresult;
+  int32_t capture_last_getbuffer_hresult;
+  int32_t capture_last_releasebuffer_hresult;
+  int32_t capture_getmixformat_hresult;
+  uint32_t capture_format_channels;
+  uint32_t capture_format_bits;
+  uint32_t capture_format_block_align;
+  uint32_t capture_format_tag;
+  uint32_t capture_format_subtype; /* 1 = IEEE float, 2 = PCM, 0 = other */
 } SeWinStreamStats;
 
 SE_API int32_t se_win_enumerate_devices(uint32_t capture_flow,

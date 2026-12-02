@@ -241,6 +241,22 @@ final class _SeWinStreamStats extends Struct {
   external double driftAppliedPpm;
   @Int32()
   external int lastHresult;
+  @Uint32() external int captureGetnextCalls;
+  @Uint32() external int capturePacketCount;
+  @Uint32() external int captureFrames;
+  @Uint32() external int captureSilentPackets;
+  @Uint32() external int captureNullDataPackets;
+  @Uint32() external int captureNonzeroSamples;
+  @Uint32() external int capturePeakAbsMicrounits;
+  @Int32() external int captureLastGetnextHresult;
+  @Int32() external int captureLastGetbufferHresult;
+  @Int32() external int captureLastReleasebufferHresult;
+  @Int32() external int captureGetmixformatHresult;
+  @Uint32() external int captureFormatChannels;
+  @Uint32() external int captureFormatBits;
+  @Uint32() external int captureFormatBlockAlign;
+  @Uint32() external int captureFormatTag;
+  @Uint32() external int captureFormatSubtype;
 }
 
 typedef _MeterCbNative = Void Function(Pointer<_SeMeterFrame>, Pointer<Void>);
@@ -505,6 +521,22 @@ class NativeFfiAudioEngine implements AudioEngineGateway {
         recoveryAttempts: s.recoveryAttempts,
         driftAppliedPpm: s.driftAppliedPpm,
         lastHresult: s.lastHresult,
+        captureGetnextCalls: s.captureGetnextCalls,
+        capturePacketCount: s.capturePacketCount,
+        captureFrames: s.captureFrames,
+        captureSilentPackets: s.captureSilentPackets,
+        captureNullDataPackets: s.captureNullDataPackets,
+        captureNonzeroSamples: s.captureNonzeroSamples,
+        capturePeakAbsMicrounits: s.capturePeakAbsMicrounits,
+        captureLastGetnextHresult: s.captureLastGetnextHresult,
+        captureLastGetbufferHresult: s.captureLastGetbufferHresult,
+        captureLastReleasebufferHresult: s.captureLastReleasebufferHresult,
+        captureGetmixformatHresult: s.captureGetmixformatHresult,
+        captureFormatChannels: s.captureFormatChannels,
+        captureFormatBits: s.captureFormatBits,
+        captureFormatBlockAlign: s.captureFormatBlockAlign,
+        captureFormatTag: s.captureFormatTag,
+        captureFormatSubtype: s.captureFormatSubtype,
       );
     } finally {
       calloc.free(statsPtr);

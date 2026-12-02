@@ -79,6 +79,24 @@ class MeterPanel extends StatelessWidget {
                 ),
               ],
             ),
+            if (!isSyntheticTestSignal && streamHealth.state != NativeStreamState.idle &&
+                streamHealth.captureGetnextCalls > 0) ...[
+              const SizedBox(height: 8),
+              Text(
+                'Capture diagnostics: ${streamHealth.capturePacketCount} packets / ${streamHealth.captureFrames} frames; '
+                'silent ${streamHealth.captureSilentPackets}; null ${streamHealth.captureNullDataPackets}; '
+                'non-zero samples ${streamHealth.captureNonzeroSamples}; peak '
+                '${(streamHealth.capturePeakAbsMicrounits / 1000000.0).toStringAsFixed(4)}; '
+                'format ${streamHealth.captureFormatChannels}ch ${streamHealth.captureFormatBits}-bit '
+                '${streamHealth.captureSampleFormatLabel} '
+                'align ${streamHealth.captureFormatBlockAlign}; HRESULTs '
+                'mix 0x${streamHealth.captureGetmixformatHresult.toRadixString(16)}, '
+                'next 0x${streamHealth.captureLastGetnextHresult.toRadixString(16)}, '
+                'buffer 0x${streamHealth.captureLastGetbufferHresult.toRadixString(16)}, '
+                'release 0x${streamHealth.captureLastReleasebufferHresult.toRadixString(16)}',
+                style: const TextStyle(fontSize: 10, color: AppTheme.textSecondary, fontFamily: 'monospace'),
+              ),
+            ],
             const SizedBox(height: 12),
             _MeterBar(
               label: 'Input Peak L/R',
