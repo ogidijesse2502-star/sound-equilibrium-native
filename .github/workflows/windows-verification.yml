@@ -88,6 +88,15 @@ jobs:
           Write-Host "Verifier exited with code: $rc"
           exit $rc
 
+      - name: Upload Windows Release Build for PLM Hardware Validation
+        if: steps.run_verifier.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sound-equilibrium-windows-x64-phase5
+          path: app/build/windows/x64/runner/Release/
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Publish Verifier Summary to GitHub Job Summary
         if: always()
         shell: pwsh
