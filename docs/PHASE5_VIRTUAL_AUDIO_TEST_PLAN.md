@@ -16,6 +16,10 @@ The WASAPI loopback-capture-only path is not suitable for this purpose. The Phas
 - Bypass is an atomic DSP dry-path selection; it must not create a parallel render loop.
 - On stop, error, device loss or crash, close WASAPI clients and leave Windows endpoint policy unchanged.
 
+## Source implementation checkpoint (2026-12-02)
+
+The `phase5-7` branch now contains the consent-gated route in the WASAPI adapter and Flutter Live Balance UI. The native route requires a per-start consent flag, explicit capture and render endpoint IDs, active endpoint state, correct endpoint flow, and distinct endpoints. It reuses the existing capture/DSP/lock-free ring/render, drift-control and bounded recovery path. The UI resets consent on stop and does not call any Windows default-device policy API. Existing DSP bypass is applied at the engine configuration boundary. These are source-level facts only; no Windows compile or physical Phase 5 pass is claimed until CI and PLM tests complete.
+
 ## Acceptance tests
 
 1. Reject start without explicit consent.
