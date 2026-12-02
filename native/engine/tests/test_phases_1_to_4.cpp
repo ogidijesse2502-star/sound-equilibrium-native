@@ -16,6 +16,19 @@
 #include <thread>
 #include <vector>
 
+// Keep native verification assertions active in every build configuration.
+// MSVC Release defines NDEBUG; the standard assert macro would otherwise
+// compile out both checks and any analyzer calls embedded in assert(...).
+#undef assert
+#define assert(expression)                                                     \
+  do {                                                                         \
+    if (!(expression)) {                                                       \
+      std::fprintf(stderr, "Assertion failed: %s (%s:%d)\n", #expression,   \
+                   __FILE__, __LINE__);                                        \
+      std::abort();                                                            \
+    }                                                                          \
+  } while (false)
+
 #if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__) && !defined(_MSC_VER)
 #define SE_TEST_TRACK_RT_ALLOCS 1
 namespace {
