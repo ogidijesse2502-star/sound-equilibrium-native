@@ -197,7 +197,10 @@ function Invoke-LoggedStep {
     "=== START_UTC: $((Get-Date).ToUniversalTime().ToString('o')) ===" | Out-File -FilePath $logPath -Append -Encoding utf8
     '' | Out-File -FilePath $logPath -Append -Encoding utf8
 
-    & $Executable @Arguments 2>&1 | Tee-Object -FilePath $logPath -Append
+    # Keep captured command output out of this function's success-output stream.
+    # Otherwise PowerShell returns both log lines and the exit code to callers,
+    # making a successful step compare as a non-zero/array result.
+    & $Executable @Arguments 2>&1 | Tee-Object -FilePath $logPath -Append | Out-Host
     $exitCode = $LASTEXITCODE
     if ($null -eq $exitCode) { $exitCode = 0 }
   } catch {
